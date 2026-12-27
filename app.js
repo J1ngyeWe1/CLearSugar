@@ -1,176 +1,852 @@
-const now = new Date();
+'use strict';
+
+/* ---------- 基础工具：日期、文本与转义 ---------- */
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const MEAL_TYPES = ['早餐', '午餐', '晚餐', '加餐'];
+const VALID_VIEWS = ['overview', 'records', 'meals', 'family'];
+const APPOINTMENT = { month: 1, day: 8, time: '09:30' };
+
+const pad2 = value => String(value).padStart(2, '0');
 const isoDay = (offset = 0) => {
-  const date = new Date(now);
+  const date = new Date();
   date.setDate(date.getDate() - offset);
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+};
+const isIsoDate = value => {
+  if (typeof value !== 'string' || !DATE_RE.test(value)) return false;
+  const [year, month, day] = value.split('-').map(Number);
+  const date = new Date(year, month - 1, day);
+  return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day;
+};
+const isTime = value => typeof value === 'string' && TIME_RE.test(value);
+const localDate = (dateStr, timeStr = '12:00') => {
+  if (!isIsoDate(dateStr)) return null;
+  const [year, month, day] = dateStr.split('-').map(Number);
+  const [hour, minute] = (isTime(timeStr) ? timeStr : '12:00').split(':').map(Number);
+  const date = new Date(year, month - 1, day, hour, minute);
+  return Number.isNaN(date.getTime()) ? null : date;
 };
 const dateLabel = (entry, withTime = true) => {
-  const date = new Date(`${entry.date || entry}T${entry.time || '12:00'}:00`);
+  const dateStr = typeof entry === 'string' ? entry : entry?.date;
+  const timeStr = typeof entry === 'string' ? '' : entry?.time;
+  const date = localDate(dateStr, timeStr || '12:00');
+  if (!date) return '日期未知';
   const day = `${date.getMonth() + 1}月${date.getDate()}日`;
-  return withTime && entry.time ? `${day} ${entry.time}` : day;
+  return withTime && timeStr ? `${day} ${timeStr}` : day;
 };
-const initialReadings = [
-  {id:'r1',date:isoDay(0),time:'08:12',value:8.1,context:'早餐后',note:'精神状态正常'},
-  {id:'r2',date:isoDay(1),time:'20:36',value:7.4,context:'晚餐后',note:'饭后散步 20 分钟'},
-  {id:'r3',date:isoDay(2),time:'07:48',value:6.8,context:'空腹',note:''},
-  {id:'r4',date:isoDay(3),time:'12:15',value:9.1,context:'午餐后',note:'我想在复诊时讨论',followUp:true},
-  {id:'r5',date:isoDay(4),time:'08:04',value:7.6,context:'早餐后',note:''},
-  {id:'r6',date:isoDay(5),time:'21:02',value:8.4,context:'晚餐后',note:'睡前测量'},
-  {id:'r7',date:isoDay(6),time:'07:55',value:6.2,context:'空腹',note:'睡眠一般'}
-];
-const initialMeals = [
-  {id:'m1',date:isoDay(0),time:'07:30',type:'早餐',name:'燕麦牛奶 · 水煮蛋',foods:'即食燕麦、牛奶、水煮蛋、半根香蕉',glucose:'',note:'早餐后 2 小时测量待补充'},
-  {id:'m2',date:isoDay(1),time:'12:20',type:'午餐',name:'杂粮饭 · 清蒸鱼',foods:'杂粮饭、清蒸鱼、西兰花',glucose:'7.4',note:'餐后散步 20 分钟'},
-  {id:'m3',date:isoDay(2),time:'18:45',type:'晚餐',name:'番茄鸡蛋面',foods:'面条、番茄、鸡蛋、青菜',glucose:'8.0',note:'与家人一起用餐'},
-  {id:'m4',date:isoDay(3),time:'15:10',type:'加餐',name:'原味酸奶 · 杏仁',foods:'无糖酸奶、少量杏仁',glucose:'',note:'餐后记录未填写'}
-];
-const load = (key, fallback) => {
-  try {
-    const saved = localStorage.getItem(key);
-    if (!saved) return fallback;
-    const parsed = JSON.parse(saved);
-    return Array.isArray(parsed) ? parsed : fallback;
-  } catch {
-    return fallback;
+const toNumber = value => {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : NaN;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : NaN;
   }
+  return NaN;
 };
-let readings = load('chengTangReadings', initialReadings);
-let meals = load('chengTangMeals', initialMeals);
-let familyMembers = load('chengTangFamilyMembers', [{id:'self',name:'我（林女士）',relation:'本人'},{id:'family-demo',name:'家人',relation:'协作成员'}]);
-let familyReminders = load('chengTangFamilyReminders', [{id:'reminder-1',title:'补录今天的血糖记录',date:isoDay(),assignee:'self',done:false},{id:'reminder-2',title:'整理复诊时想讨论的问题',date:isoDay(-2),assignee:'family-demo',done:false},{id:'reminder-3',title:'回顾本周的记录',date:isoDay(),assignee:'self',done:true}]);
-let mealFilter = 'all';
-let toastTimer;
+const cleanLine = (value, max = 100) => (
+  typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : ''
+);
+const cleanNote = (value, max = 300) => (
+  typeof value === 'string' ? value.trim().slice(0, max) : ''
+);
+const createId = prefix => `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+}[char]));
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
-const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
-const persist = () => { try { localStorage.setItem('chengTangReadings',JSON.stringify(readings)); localStorage.setItem('chengTangMeals',JSON.stringify(meals)); localStorage.setItem('chengTangFamilyMembers',JSON.stringify(familyMembers)); localStorage.setItem('chengTangFamilyReminders',JSON.stringify(familyReminders)); } catch { toast('当前浏览器无法保存本地数据'); } };
-const toast = message => { const el=$('#toast'); el.textContent=message; el.classList.add('show'); clearTimeout(toastTimer); toastTimer=setTimeout(()=>el.classList.remove('show'),2500); };
-const sortedReadings = () => [...readings].sort((a,b)=>`${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
-const lastWeek = () => readings.filter(item=>item.date>=isoDay(6)&&item.date<=isoDay());
-function renderChart(entries){
-  const days=Array.from({length:7},(_,i)=>isoDay(6-i));
-  const vals=days.map(day=>{const group=entries.filter(item=>item.date===day);return group.length?group.reduce((sum,item)=>sum+Number(item.value),0)/group.length:null;});
-  const w=660,h=168,p=12,points=vals.map((value,i)=>value===null?null:{x:p+i*(w-2*p)/6,y:p+(12-Math.min(12,Math.max(3,value)))*(h-2*p)/9,value});
-  const present=points.filter(Boolean),grid=[0,1,2,3].map(i=>`<line class="chart-grid-line" x1="0" y1="${p+i*(h-2*p)/3}" x2="${w}" y2="${p+i*(h-2*p)/3}"/>`).join('');
-  const path=present.map((point,i)=>`${i?'L':'M'} ${point.x} ${point.y}`).join(' '),area=present.length?`${path} L ${present.at(-1).x} ${h-p} L ${present[0].x} ${h-p} Z`:'';
-  const labels=days.map(day=>`周${'日一二三四五六'[new Date(`${day}T12:00:00`).getDay()]}`);
-  $$('.chart-x-labels').forEach(container=>{
-    container.innerHTML=labels.map((label,i)=>`<span style="left:${((p+i*(w-2*p)/6)/w)*100}%">${label}</span>`).join('');
+
+/* ---------- 演示数据与本地存储键 ---------- */
+const KEYS = {
+  readings: 'chengTangReadings',
+  meals: 'chengTangMeals',
+  members: 'chengTangFamilyMembers',
+  reminders: 'chengTangFamilyReminders',
+  session: 'chengTangDemoSession'
+};
+
+const initialReadings = [
+  { id: 'r1', date: isoDay(0), time: '08:12', value: 8.1, context: '早餐后', note: '精神状态正常', followUp: false },
+  { id: 'r2', date: isoDay(1), time: '20:36', value: 7.4, context: '晚餐后', note: '饭后散步 20 分钟', followUp: false },
+  { id: 'r3', date: isoDay(2), time: '07:48', value: 6.8, context: '空腹', note: '', followUp: false },
+  { id: 'r4', date: isoDay(3), time: '12:15', value: 9.1, context: '午餐后', note: '我想在复诊时讨论', followUp: true },
+  { id: 'r5', date: isoDay(4), time: '08:04', value: 7.6, context: '早餐后', note: '', followUp: false },
+  { id: 'r6', date: isoDay(5), time: '21:02', value: 8.4, context: '晚餐后', note: '睡前测量', followUp: false },
+  { id: 'r7', date: isoDay(6), time: '07:55', value: 6.2, context: '空腹', note: '睡眠一般', followUp: false }
+];
+const initialMeals = [
+  { id: 'm1', date: isoDay(0), time: '07:30', type: '早餐', name: '燕麦牛奶 · 水煮蛋', foods: '即食燕麦、牛奶、水煮蛋、半根香蕉', glucose: null, note: '早餐后 2 小时测量待补充' },
+  { id: 'm2', date: isoDay(1), time: '12:20', type: '午餐', name: '杂粮饭 · 清蒸鱼', foods: '杂粮饭、清蒸鱼、西兰花', glucose: 7.4, note: '餐后散步 20 分钟' },
+  { id: 'm3', date: isoDay(2), time: '18:45', type: '晚餐', name: '番茄鸡蛋面', foods: '面条、番茄、鸡蛋、青菜', glucose: 8.0, note: '与家人一起用餐' },
+  { id: 'm4', date: isoDay(3), time: '15:10', type: '加餐', name: '原味酸奶 · 杏仁', foods: '无糖酸奶、少量杏仁', glucose: null, note: '餐后记录未填写' }
+];
+const DEFAULT_MEMBERS = [
+  { id: 'self', name: '我（林女士）', relation: '本人' },
+  { id: 'family-demo', name: '家人', relation: '协作成员' }
+];
+const initialReminders = [
+  { id: 'reminder-1', title: '补录今天的血糖记录', date: isoDay(), assignee: 'self', done: false },
+  { id: 'reminder-2', title: '整理复诊时想讨论的问题', date: isoDay(-2), assignee: 'family-demo', done: false },
+  { id: 'reminder-3', title: '回顾本周的记录', date: isoDay(), assignee: 'self', done: true }
+];
+
+/* ---------- 本地数据清洗：坏条目或坏缓存不阻断启动 ---------- */
+function sanitizeReadings(raw) {
+  return (Array.isArray(raw) ? raw : []).flatMap(item => {
+    if (!item || typeof item !== 'object') return [];
+    const value = toNumber(item.value);
+    const context = cleanLine(item.context, 20);
+    if (!isIsoDate(item.date) || !isTime(item.time) || !context) return [];
+    if (!Number.isFinite(value) || value < 0 || value > 80) return [];
+    return [{
+      id: cleanLine(item.id, 80) || createId('r'),
+      date: item.date,
+      time: item.time,
+      value,
+      context,
+      note: cleanNote(item.note, 300),
+      followUp: item.followUp === true
+    }];
   });
-  ['#glucose-chart','#family-glucose-chart'].forEach(selector=>{
-    const svg=$(selector);
-    if(!svg)return;
-    const bounds=svg.getBoundingClientRect();
-    const circleScale=bounds.width&&bounds.height?bounds.height*w/(bounds.width*h):1;
-    const chartMarkup=`<defs><linearGradient id="chartFill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stop-color="#b7d86b" stop-opacity=".27"/><stop offset="100%" stop-color="#b7d86b" stop-opacity="0"/></linearGradient></defs>${grid}${area?`<path class="chart-area" d="${area}"/>`:''}${present.length?`<path class="chart-line" d="${path}"/>`:''}${present.map(point=>`<circle class="chart-point" cx="${point.x}" cy="${point.y}" r="4" transform="translate(${point.x} ${point.y}) scale(${circleScale} 1) translate(${-point.x} ${-point.y})"><title>${point.value.toFixed(1)} mmol/L</title></circle>`).join('')}`;
-    svg.innerHTML=chartMarkup;
+}
+function sanitizeMeals(raw) {
+  return (Array.isArray(raw) ? raw : []).flatMap(item => {
+    if (!item || typeof item !== 'object') return [];
+    const type = MEAL_TYPES.includes(item.type) ? item.type : '';
+    const name = cleanLine(item.name, 60);
+    if (!type || !name || !isIsoDate(item.date) || !isTime(item.time)) return [];
+    const glucose = toNumber(item.glucose);
+    return [{
+      id: cleanLine(item.id, 80) || createId('m'),
+      date: item.date,
+      time: item.time,
+      type,
+      name,
+      foods: cleanNote(item.foods, 300),
+      glucose: Number.isFinite(glucose) && glucose >= 0 && glucose <= 80 ? glucose : null,
+      note: cleanNote(item.note, 200)
+    }];
   });
 }
-function renderMetrics(){
-  const entries=lastWeek(),vals=entries.map(item=>Number(item.value)).filter(Number.isFinite),avg=vals.length?(vals.reduce((sum,value)=>sum+value,0)/vals.length).toFixed(1):'—',range=vals.length?`${Math.min(...vals).toFixed(1)}–${Math.max(...vals).toFixed(1)}`:'—';
-  $('#reading-count').textContent=vals.length;$('#average-value').textContent=avg;$('#range-value').textContent=range;$('#prep-count').textContent=`${vals.length} 条`;
-  $('#records-count-metric').innerHTML=`${vals.length} <small>条</small>`;$('#records-average-metric').innerHTML=`${avg} <small>mmol/L</small>`;$('#records-range-metric').textContent=range;$('#meal-count').textContent=meals.length;renderChart(entries);
+function sanitizeMembers(raw) {
+  const list = [];
+  const seen = new Set();
+  (Array.isArray(raw) ? raw : []).forEach(item => {
+    if (!item || typeof item !== 'object') return;
+    const name = cleanLine(item.name, 24);
+    if (!name) return;
+    const id = cleanLine(item.id, 80) || createId('member');
+    if (seen.has(id)) return;
+    seen.add(id);
+    list.push({ id, name, relation: cleanLine(item.relation, 20) || '家人' });
+  });
+  if (!list.length) return DEFAULT_MEMBERS.map(member => ({ ...member }));
+  if (!list.some(member => member.id === 'self')) list.unshift({ ...DEFAULT_MEMBERS[0] });
+  return list;
 }
-function renderReadings(){
-  const query=$('#reading-search').value.trim().toLowerCase(),items=sortedReadings().filter(item=>`${item.context} ${item.note} ${item.date} ${item.time}`.toLowerCase().includes(query));
-  $('#reading-table-body').innerHTML=items.length?items.map(item=>`<tr><td>${esc(dateLabel(item))}</td><td><span class="value-cell">${Number(item.value).toFixed(1)}</span></td><td><span class="context-tag">${esc(item.context)}</span></td><td>${esc(item.note||'—')}</td><td><button class="followup-toggle" type="button" data-followup="${esc(item.id)}" aria-pressed="${Boolean(item.followUp)}">${item.followUp?'已标记讨论':'标记讨论'}</button><button class="row-more" type="button" data-delete-reading="${esc(item.id)}" aria-label="删除记录">×</button></td></tr>`).join(''):'<tr><td colspan="5" class="empty-row">没有找到匹配的记录</td></tr>';
-  $('#reading-table-count').textContent=`显示 ${items.length} 条记录`;
+function sanitizeReminders(raw, members) {
+  const memberIds = new Set((members || []).map(member => member.id));
+  const seen = new Set();
+  return (Array.isArray(raw) ? raw : []).flatMap(item => {
+    if (!item || typeof item !== 'object') return [];
+    const title = cleanLine(item.title, 60);
+    if (!title || !isIsoDate(item.date)) return [];
+    const id = cleanLine(item.id, 80) || createId('reminder');
+    if (seen.has(id)) return [];
+    seen.add(id);
+    return [{
+      id,
+      title,
+      date: item.date,
+      assignee: memberIds.has(item.assignee) ? item.assignee : 'self',
+      done: item.done === true
+    }];
+  });
 }
-function renderRecent(){
-  const latest=sortedReadings()[0];
-  $('#latest-reading-time').textContent=latest?`${dateLabel(latest,false)} · ${latest.time}`:'暂无记录';
-  $('#latest-reading-value').innerHTML=latest?`${Number(latest.value).toFixed(1)} <small>mmol/L</small>`:'—';
-  $('#latest-reading-note').textContent=latest?`${latest.context}${latest.note?` · ${latest.note}`:''}`:'添加血糖记录后，这里会显示最近一次记录。';
-  const meal=[...meals].sort((a,b)=>`${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`))[0];
-  $('#latest-meal-name').textContent=meal?meal.name:'暂无餐食记录';
-  $('#latest-meal-meta').textContent=meal?`${meal.type} · ${meal.glucose?`餐后记录 ${meal.glucose} mmol/L`:'餐后记录待补充'}`:'添加餐食记录后，这里会显示最近一次观察。';
-  $('.meal-feature .inline-action').innerHTML=meal?'补充餐后记录 <span>→</span>':'记录一餐 <span>→</span>';
+function loadCollection(key, fallback, sanitize) {
+  let parsed;
+  try {
+    const saved = localStorage.getItem(key);
+    if (!saved) return sanitize(fallback);
+    parsed = JSON.parse(saved);
+  } catch {
+    return sanitize(fallback);
+  }
+  if (!Array.isArray(parsed)) return sanitize(fallback);
+  const cleaned = sanitize(parsed);
+  // 整组缓存都不可用时回退演示数据；用户主动清空（空数组）则保留空态
+  return cleaned.length === 0 && parsed.length > 0 ? sanitize(fallback) : cleaned;
 }
-function renderMeals(){
-  const ordered=[...meals].sort((a,b)=>`${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`)),items=mealFilter==='all'?ordered:ordered.filter(item=>item.type===mealFilter);
-  $('#meal-list').innerHTML=items.length?items.map(item=>`<article class="meal-card"><div class="meal-card-header"><span class="meal-type-mark">${esc(item.type.slice(0,1))}</span><div><strong>${esc(item.name)}</strong><small>${esc(dateLabel(item))} · ${esc(item.type)}</small></div><span class="feature-arrow">↗</span></div><div class="meal-card-body"><p>${esc(item.foods||'未填写餐食内容')}</p><p class="meal-note">${esc(item.note||'暂无备注')}</p></div><div class="meal-glucose"><span>餐后测量记录</span>${item.glucose?`<strong>${esc(Number(item.glucose).toFixed(1))} mmol/L</strong>`:'<strong class="meal-pending">尚未补充</strong>'}</div></article>`).join(''):'<article class="panel empty-row">这个分类还没有记录</article>';
+
+let familyMembers = loadCollection(KEYS.members, DEFAULT_MEMBERS, sanitizeMembers);
+let readings = loadCollection(KEYS.readings, initialReadings, sanitizeReadings);
+let meals = loadCollection(KEYS.meals, initialMeals, sanitizeMeals);
+let familyReminders = loadCollection(KEYS.reminders, initialReminders, raw => sanitizeReminders(raw, familyMembers));
+let mealFilter = 'all';
+let toastTimer;
+let renderedDate = isoDay();
+
+const toast = message => {
+  const el = $('#toast');
+  if (!el) return;
+  el.textContent = message;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2500);
+};
+const persist = () => {
+  try {
+    localStorage.setItem(KEYS.readings, JSON.stringify(readings));
+    localStorage.setItem(KEYS.meals, JSON.stringify(meals));
+    localStorage.setItem(KEYS.members, JSON.stringify(familyMembers));
+    localStorage.setItem(KEYS.reminders, JSON.stringify(familyReminders));
+  } catch {
+    toast('当前浏览器无法保存本地数据');
+  }
+};
+
+/* ---------- 数据读取辅助 ---------- */
+const sortedReadings = () => [...readings].sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
+const lastWeek = () => readings.filter(item => item.date >= isoDay(6) && item.date <= isoDay());
+
+/* ---------- 图表 ---------- */
+const formatTick = value => {
+  const rounded = Math.round(value * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+};
+const chartDomain = values => {
+  if (!values.length) return { min: 3, max: 12 };
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const padding = Math.max((max - min) * 0.15, 0.6);
+  let low = Math.max(0, min - padding);
+  let high = max + padding;
+  low = Math.floor(low * 10) / 10;
+  high = Math.ceil(high * 10) / 10;
+  if (high - low < 1.2) high = Math.round((low + 1.2) * 10) / 10;
+  return { min: low, max: high };
+};
+function renderChart(entries) {
+  const days = Array.from({ length: 7 }, (_, i) => isoDay(6 - i));
+  const dailyValues = days.map(day => {
+    const group = entries.filter(item => item.date === day);
+    if (!group.length) return null;
+    return group.reduce((sum, item) => sum + item.value, 0) / group.length;
+  });
+  const presentValues = dailyValues.filter(value => value !== null && Number.isFinite(value));
+  const domain = chartDomain(presentValues);
+  const w = 660;
+  const h = 168;
+  const p = 12;
+  const xFor = index => p + index * (w - 2 * p) / 6;
+  const yFor = value => p + (domain.max - value) * (h - 2 * p) / (domain.max - domain.min);
+  const points = dailyValues.map((value, index) => (
+    value === null || !Number.isFinite(value) ? null : { x: xFor(index), y: yFor(value), value }
+  ));
+  const present = points.filter(Boolean);
+  const grid = [0, 1, 2, 3].map(i => {
+    const y = p + i * (h - 2 * p) / 3;
+    return `<line class="chart-grid-line" x1="0" y1="${y}" x2="${w}" y2="${y}"/>`;
+  }).join('');
+  const ticks = [0, 1, 2, 3].map(i => domain.max - (domain.max - domain.min) * i / 3);
+  const labels = days.map(day => {
+    const date = localDate(day);
+    return `周${'日一二三四五六'[date.getDay()]}`;
+  });
+  const path = present.map((point, index) => `${index ? 'L' : 'M'} ${point.x} ${point.y}`).join(' ');
+  const area = present.length
+    ? `${path} L ${present.at(-1).x} ${h - p} L ${present[0].x} ${h - p} Z`
+    : '';
+  $$('.chart-y-labels').forEach(container => {
+    container.innerHTML = ticks.map(tick => `<span>${formatTick(tick)}</span>`).join('');
+  });
+  $$('.chart-x-labels').forEach(container => {
+    container.innerHTML = labels.map((label, i) => (
+      `<span style="left:${(xFor(i) / w * 100).toFixed(3)}%">${label}</span>`
+    )).join('');
+  });
+  const ariaDetail = labels.map((label, i) => (
+    dailyValues[i] === null ? `${label}无记录` : `${label} ${dailyValues[i].toFixed(1)} mmol/L`
+  )).join('，');
+  ['#glucose-chart', '#family-glucose-chart'].forEach(selector => {
+    const svg = $(selector);
+    if (!svg) return;
+    const bounds = svg.getBoundingClientRect();
+    const circleScale = bounds.width && bounds.height ? bounds.height * w / (bounds.width * h) : 1;
+    const gradientId = `chartFill-${svg.id}`;
+    const chartMarkup = `
+      <defs>
+        <linearGradient id="${gradientId}" x1="0" x2="0" y1="0" y2="1">
+          <stop offset="0%" stop-color="#b7d86b" stop-opacity=".27"/>
+          <stop offset="100%" stop-color="#b7d86b" stop-opacity="0"/>
+        </linearGradient>
+      </defs>
+      ${grid}
+      ${area ? `<path class="chart-area" fill="url(#${gradientId})" d="${area}"/>` : ''}
+      ${present.length ? `<path class="chart-line" d="${path}"/>` : ''}
+      ${present.map(point => (
+        `<circle class="chart-point" cx="${point.x}" cy="${point.y}" r="4" transform="translate(${point.x} ${point.y}) scale(${circleScale} 1) translate(${-point.x} ${-point.y})"><title>${point.value.toFixed(1)} mmol/L</title></circle>`
+      )).join('')}
+    `;
+    svg.innerHTML = chartMarkup;
+    const baseLabel = svg.id === 'family-glucose-chart'
+      ? '我的近七天血糖记录趋势图（同一天多条记录取平均）'
+      : '近七天血糖记录趋势图（同一天多条记录取平均）';
+    svg.setAttribute('aria-label', `${baseLabel}：${ariaDetail}`);
+  });
 }
-function renderFamily(){
-  $('#family-members').innerHTML=familyMembers.map(member=>`<div class="family-member"><span class="family-member-avatar">${esc(member.name.slice(0,1))}</span><span class="family-member-copy"><strong>${esc(member.name)}</strong><small>${esc(member.relation)}</small></span></div>`).join('');
-  const pending=familyReminders.filter(item=>!item.done).length;
-  $('#family-nav-count').textContent=pending;
-    $('#family-reminder-list').innerHTML=familyReminders.length ? familyReminders.map(item => {
-      const member = familyMembers.find(person => person.id === item.assignee);
-      return `<label class="family-reminder ${item.done ? 'reminder-done' : ''}">
-        <input class="reminder-check" type="checkbox" data-toggle-reminder="${esc(item.id)}" ${item.done ? 'checked' : ''} aria-label="${item.done ? '恢复' : '完成'}提醒：${esc(item.title)}">
-        <span class="reminder-copy"><strong>${esc(item.title)}</strong><small>${esc(member?.name || '我')} · ${item.done ? '已完成' : '待完成'}</small></span>
+
+/* ---------- 页面渲染 ---------- */
+function renderMetrics() {
+  const entries = lastWeek();
+  const values = entries.map(item => item.value).filter(Number.isFinite);
+  const average = values.length ? (values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(1) : '—';
+  const range = values.length ? `${Math.min(...values).toFixed(1)}–${Math.max(...values).toFixed(1)}` : '—';
+  $('#reading-count').textContent = values.length;
+  $('#average-value').textContent = average;
+  $('#range-value').textContent = range;
+  $('#prep-count').textContent = `${values.length} 条`;
+  $('#records-count-metric').innerHTML = `${values.length} <small>条</small>`;
+  $('#records-average-metric').innerHTML = values.length ? `${average} <small>mmol/L</small>` : '—';
+  $('#records-range-metric').textContent = range;
+  $('#meal-count').textContent = meals.length;
+  renderChart(entries);
+}
+function renderReadings() {
+  const query = $('#reading-search').value.trim().toLowerCase();
+  const items = sortedReadings().filter(item => (
+    `${item.context} ${item.note} ${item.date} ${item.time}`.toLowerCase().includes(query)
+  ));
+  $('#reading-table-body').innerHTML = items.length ? items.map(item => `
+    <tr>
+      <td>${esc(dateLabel(item))}</td>
+      <td><span class="value-cell">${item.value.toFixed(1)}</span></td>
+      <td><span class="context-tag">${esc(item.context)}</span></td>
+      <td>${esc(item.note || '—')}</td>
+      <td>
+        <button class="followup-toggle" type="button" data-followup="${esc(item.id)}" aria-pressed="${Boolean(item.followUp)}">${item.followUp ? '已标记讨论' : '标记讨论'}</button>
+        <button class="row-more" type="button" data-delete-reading="${esc(item.id)}" aria-label="删除 ${esc(dateLabel(item))} ${item.value.toFixed(1)} mmol/L 的记录">×</button>
+      </td>
+    </tr>
+  `).join('') : '<tr><td colspan="5" class="empty-row">没有找到匹配的记录</td></tr>';
+  $('#reading-table-count').textContent = `显示 ${items.length} 条记录`;
+}
+function renderRecent() {
+  const latest = sortedReadings()[0];
+  $('#latest-reading-time').textContent = latest ? `${dateLabel(latest, false)} · ${latest.time}` : '暂无记录';
+  $('#latest-reading-value').innerHTML = latest ? `${latest.value.toFixed(1)} <small>mmol/L</small>` : '—';
+  $('#latest-reading-note').textContent = latest
+    ? `${latest.context}${latest.note ? ` · ${latest.note}` : ''}`
+    : '添加血糖记录后，这里会显示最近一次记录。';
+  const meal = [...meals].sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`))[0];
+  $('#latest-meal-name').textContent = meal ? meal.name : '暂无餐食记录';
+  $('#latest-meal-meta').textContent = meal
+    ? `${meal.type} · ${meal.glucose !== null ? `餐后记录 ${meal.glucose.toFixed(1)} mmol/L` : '餐后记录待补充'}`
+    : '添加餐食记录后，这里会显示最近一次观察。';
+  $('.meal-feature .inline-action').innerHTML = meal ? '补充餐后记录 <span>→</span>' : '记录一餐 <span>→</span>';
+}
+function renderMeals() {
+  const ordered = [...meals].sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
+  const items = mealFilter === 'all' ? ordered : ordered.filter(item => item.type === mealFilter);
+  $('#meal-list').innerHTML = items.length ? items.map(item => `
+    <article class="meal-card">
+      <div class="meal-card-header">
+        <span class="meal-type-mark">${esc(item.type.slice(0, 1))}</span>
+        <div><strong>${esc(item.name)}</strong><small>${esc(dateLabel(item))} · ${esc(item.type)}</small></div>
+        <button class="row-more" type="button" data-delete-meal="${esc(item.id)}" aria-label="删除 ${esc(dateLabel(item))} 的${esc(item.type)}记录">×</button>
+      </div>
+      <div class="meal-card-body">
+        <p>${esc(item.foods || '未填写餐食内容')}</p>
+        <p class="meal-note">${esc(item.note || '暂无备注')}</p>
+      </div>
+      <div class="meal-glucose">
+        <span>餐后测量记录</span>
+        ${item.glucose !== null ? `<strong>${item.glucose.toFixed(1)} mmol/L</strong>` : '<strong class="meal-pending">尚未补充</strong>'}
+      </div>
+    </article>
+  `).join('') : '<article class="panel empty-row">这个分类还没有记录</article>';
+}
+function renderFamily() {
+  $('#family-members').innerHTML = familyMembers.map(member => `
+    <div class="family-member">
+      <span class="family-member-avatar">${esc(member.name.slice(0, 1))}</span>
+      <span class="family-member-copy"><strong>${esc(member.name)}</strong><small>${esc(member.relation)}</small></span>
+      ${member.id === 'self' ? '' : `<button class="row-more member-remove" type="button" data-delete-member="${esc(member.id)}" aria-label="移除协作成员：${esc(member.name)}">×</button>`}
+    </div>
+  `).join('');
+  const pending = familyReminders.filter(item => !item.done).length;
+  $('#family-nav-count').textContent = pending;
+  $('#family-reminder-list').innerHTML = familyReminders.length ? familyReminders.map(item => {
+    const member = familyMembers.find(person => person.id === item.assignee);
+    const inputId = `reminder-${item.id}`;
+    return `
+      <div class="family-reminder ${item.done ? 'reminder-done' : ''}">
+        <input class="reminder-check" id="${esc(inputId)}" type="checkbox" data-toggle-reminder="${esc(item.id)}" ${item.done ? 'checked' : ''}>
+        <label class="reminder-copy" for="${esc(inputId)}">
+          <strong>${esc(item.title)}</strong>
+          <small>${esc(member?.name || '我')} · ${item.done ? '已完成' : '待完成'}</small>
+        </label>
         <time class="reminder-due">${esc(dateLabel(item.date, false))}</time>
-      </label>`;
-    }).join('') : '<p class="flagged-empty">还没有提醒，可以添加一条家庭协作事项。</p>';
-  const flags=sortedReadings().filter(item=>item.followUp);
-  $('#flagged-count').textContent=flags.length;
-  $('#flagged-reading-list').innerHTML=flags.length?flags.map(item=>`<div class="flagged-reading"><span class="flagged-mark">!</span><span class="flagged-copy"><strong>${Number(item.value).toFixed(1)} mmol/L · ${esc(item.context)}</strong><small>${esc(dateLabel(item))}</small><p>${esc(item.note||'你标记了这条记录，准备复诊时讨论。')}</p></span><button class="text-button" data-navigate="records">查看 ↗</button></div>`).join(''):'<div class="flagged-empty">目前没有手动标记的记录。你可以在血糖记录中标记想带去讨论的读数。</div>';
-  const recent=lastWeek(),values=recent.map(item=>Number(item.value)).filter(Number.isFinite),average=values.length?(values.reduce((sum,value)=>sum+value,0)/values.length).toFixed(1):'—';
-  $('#family-reading-count').textContent=values.length;$('#family-reading-average').textContent=average;
+        <button class="row-more" type="button" data-delete-reminder="${esc(item.id)}" aria-label="删除提醒：${esc(item.title)}">×</button>
+      </div>
+    `;
+  }).join('') : '<p class="flagged-empty">还没有提醒，可以添加一条家庭协作事项。</p>';
+  const flags = sortedReadings().filter(item => item.followUp);
+  $('#flagged-count').textContent = flags.length;
+  $('#flagged-reading-list').innerHTML = flags.length ? flags.map(item => `
+    <div class="flagged-reading">
+      <span class="flagged-mark">!</span>
+      <span class="flagged-copy">
+        <strong>${item.value.toFixed(1)} mmol/L · ${esc(item.context)}</strong>
+        <small>${esc(dateLabel(item))}</small>
+        <p>${esc(item.note || '你标记了这条记录，准备复诊时讨论。')}</p>
+      </span>
+      <button class="text-button" type="button" data-navigate="records">查看 ↗</button>
+    </div>
+  `).join('') : '<div class="flagged-empty">目前没有手动标记的记录。你可以在血糖记录中标记想带去讨论的读数。</div>';
+  const recent = lastWeek();
+  const values = recent.map(item => item.value).filter(Number.isFinite);
+  const average = values.length ? (values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(1) : '—';
+  $('#family-reading-count').textContent = values.length;
+  $('#family-reading-average').textContent = values.length ? average : '—';
 }
-function switchView(view){
-  $$('.view-panel').forEach(panel=>panel.classList.toggle('active',panel.id===`view-${view}`));$$('.nav-item').forEach(button=>button.classList.toggle('active',button.dataset.view===view));
-  const button=$(`.nav-item[data-view="${view}"]`);$('#topbar-title').textContent=view==='family'?'家庭协作与提醒':button?button.textContent.trim():'今日总览';if(location.hash!==`#${view}`)history.replaceState(null,'',`#${view}`);renderChart(lastWeek());
+
+/* ---------- 日期头部、问候语与复诊日期 ---------- */
+function nextAppointmentDate() {
+  const current = new Date();
+  const todayStart = new Date(current.getFullYear(), current.getMonth(), current.getDate());
+  let date = new Date(current.getFullYear(), APPOINTMENT.month - 1, APPOINTMENT.day, 12);
+  if (date < todayStart) date = new Date(current.getFullYear() + 1, APPOINTMENT.month - 1, APPOINTMENT.day, 12);
+  return date;
 }
-function summaryText(){
-  const recent=lastWeek().sort((a,b)=>`${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`)),avg=recent.length?(recent.reduce((sum,item)=>sum+Number(item.value),0)/recent.length).toFixed(1):'暂无记录';
-  const details=recent.length?recent.map(item=>`- ${dateLabel(item)} | ${item.value} mmol/L | ${item.context}${item.note?` | ${item.note}`:''}`).join('\n'):'- 近 7 天暂无血糖记录';
-  return `复诊沟通摘要（近 7 天）\n\n血糖记录：${recent.length} 条\n记录均值：${avg} mmol/L\n\n测量明细\n${details}\n\n想和医生讨论的问题：\n- 哪些测量时点适合我？\n- 近期生活或用药变化是否需要纳入解读？\n\n注意：记录均值不代表个人治疗目标。`;
+function renderDateHeader() {
+  const current = new Date();
+  $('#today-label').textContent = new Intl.DateTimeFormat('zh-CN', {
+    year: 'numeric', month: 'long', day: 'numeric', weekday: 'long'
+  }).format(current);
+  $('#welcome-date').textContent = `${new Intl.DateTimeFormat('zh-CN', { weekday: 'long' }).format(current)} · 个人健康空间`;
+  const hour = current.getHours();
+  const greeting = hour < 5 ? '夜深了' : hour < 11 ? '早上好' : hour < 13 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
+  $('#greeting').textContent = greeting;
+  const appointment = nextAppointmentDate();
+  $('#appointment-day').textContent = pad2(appointment.getDate());
+  $('#appointment-month').textContent = `${appointment.getMonth() + 1}月`;
+  $('#appointment-weekday').textContent = `周${'日一二三四五六'[appointment.getDay()]} · ${APPOINTMENT.time}`;
+  $('#appointment-metric').textContent = `${appointment.getMonth() + 1} 月 ${appointment.getDate()} 日`;
 }
-function download(text){const blob=new Blob([text],{type:'text/plain;charset=utf-8'}),link=document.createElement('a');link.href=URL.createObjectURL(blob);link.download='复诊沟通摘要.txt';link.click();URL.revokeObjectURL(link.href);toast('摘要已下载');}
-function openDialog(mode){
-  const dialog=$('#app-dialog'),fields=$('#dialog-fields'),submit=$('#dialog-submit');$('#dialog-form').dataset.mode=mode;submit.dataset.download='false';
-  if(mode==='reading'){
-    $('#dialog-eyebrow').textContent='个人健康空间 / 血糖';$('#dialog-title').textContent='记录血糖';submit.textContent='保存记录';
-    fields.innerHTML=`<div class="form-grid"><div class="form-field"><label for="f-value">血糖值 (mmol/L) *</label><input id="f-value" name="value" type="number" min="0" max="80" step="0.1" required placeholder="例如 7.2"></div><div class="form-field"><label for="f-context">测量时点 *</label><select id="f-context" name="context" required><option value="">请选择</option><option>空腹</option><option>早餐前</option><option>早餐后</option><option>午餐前</option><option>午餐后</option><option>晚餐前</option><option>晚餐后</option><option>睡前</option><option>其他</option></select></div><div class="form-field"><label for="f-date">日期 *</label><input id="f-date" name="date" type="date" value="${isoDay()}" max="${isoDay()}" required></div><div class="form-field"><label for="f-time">时间 *</label><input id="f-time" name="time" type="time" value="${new Date().toTimeString().slice(0,5)}" required></div></div><div class="form-field"><label for="f-note">备注</label><textarea id="f-note" name="note" placeholder="例如餐食、活动、身体感受"></textarea></div><p class="form-hint">记录用于个人回顾与复诊沟通，不会自动判断是否异常。</p>`;
-  }else if(mode==='meal'){
-    $('#dialog-eyebrow').textContent='个人健康空间 / 餐食观察';$('#dialog-title').textContent='记录一餐';submit.textContent='保存餐食';
-    fields.innerHTML=`<div class="form-grid"><div class="form-field"><label for="f-type">餐次 *</label><select id="f-type" name="type"><option>早餐</option><option>午餐</option><option>晚餐</option><option>加餐</option></select></div><div class="form-field"><label for="f-name">餐食名称 *</label><input id="f-name" name="name" required maxlength="60" placeholder="例如：杂粮饭 · 清蒸鱼"></div><div class="form-field"><label for="f-date">日期 *</label><input id="f-date" name="date" type="date" value="${isoDay()}" max="${isoDay()}" required></div><div class="form-field"><label for="f-time">时间 *</label><input id="f-time" name="time" type="time" value="${new Date().toTimeString().slice(0,5)}" required></div></div><div class="form-field"><label for="f-foods">食物与份量</label><textarea id="f-foods" name="foods" placeholder="按自己的习惯简单记下即可"></textarea></div><div class="form-grid"><div class="form-field"><label for="f-glucose">餐后测量值 (mmol/L)</label><input id="f-glucose" name="glucose" type="number" min="0" max="80" step="0.1" placeholder="可稍后补充"></div><div class="form-field"><label for="f-meal-note">备注</label><input id="f-meal-note" name="note" maxlength="100" placeholder="活动、感受等"></div></div><p class="form-hint">餐食记录帮助回忆生活背景，不用于推断因果或生成饮食处方。</p>`;
-  }else if(mode==='summary'){
-    $('#dialog-eyebrow').textContent='个人健康空间 / 复诊准备';$('#dialog-title').textContent='复诊摘要';submit.textContent='下载摘要';submit.dataset.download='true';fields.innerHTML=`<p class="form-hint">以下内容由已录入数据整理，供你与医护人员沟通；不是诊断或治疗建议。</p><div class="summary-output" id="summary-output">${esc(summaryText())}</div>`;
-  }else if(mode==='member'){
-    $('#dialog-eyebrow').textContent='家庭协作 / 成员';$('#dialog-title').textContent='添加协作成员';submit.textContent='添加成员';
-    fields.innerHTML='<div class="form-field"><label for="f-member-name">家人称呼 *</label><input id="f-member-name" name="name" required maxlength="24" placeholder="例如：女儿"></div><div class="form-field"><label for="f-member-relation">关系</label><select id="f-member-relation" name="relation"><option>家人</option><option>伴侣</option><option>子女</option><option>其他照护者</option></select></div><p class="form-hint">此操作只在当前浏览器添加协作显示，不会向对方发送邀请。</p>';
-  }else if(mode==='reminder'){
-    $('#dialog-eyebrow').textContent='家庭协作 / 提醒';$('#dialog-title').textContent='新建家庭提醒';submit.textContent='保存提醒';
-    const options=familyMembers.map(member=>`<option value="${esc(member.id)}">${esc(member.name)}</option>`).join('');
-    fields.innerHTML=`<div class="form-field"><label for="f-reminder-title">提醒内容 *</label><input id="f-reminder-title" name="title" required maxlength="60" placeholder="例如：整理复诊时想讨论的问题"></div><div class="form-grid"><div class="form-field"><label for="f-reminder-date">日期 *</label><input id="f-reminder-date" name="date" type="date" value="${isoDay()}" required></div><div class="form-field"><label for="f-reminder-assignee">协作成员</label><select id="f-reminder-assignee" name="assignee">${options}</select></div></div><p class="form-hint">可用于安排测量记录、复诊准备等日常事项；不包含用药剂量建议。</p>`;
+function checkDateChange() {
+  if (renderedDate === isoDay()) return;
+  renderedDate = isoDay();
+  renderDateHeader();
+  refresh();
+}
+
+/* ---------- 复诊摘要与下载 ---------- */
+function formatShortDate(dateStr) {
+  const date = localDate(dateStr);
+  return date ? `${date.getMonth() + 1}月${date.getDate()}日` : dateStr;
+}
+function summaryText() {
+  const recent = lastWeek().sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
+  const values = recent.map(item => item.value).filter(Number.isFinite);
+  const average = values.length ? (values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(1) : '';
+  const details = recent.length
+    ? recent.map(item => `- ${dateLabel(item)} | ${item.value.toFixed(1)} mmol/L | ${item.context}${item.note ? ` | ${item.note}` : ''}`).join('\n')
+    : '- 近 7 天暂无血糖记录';
+  const flagged = recent.filter(item => item.followUp);
+  const flaggedLines = flagged.length
+    ? flagged.map(item => `- ${dateLabel(item)} | ${item.value.toFixed(1)} mmol/L | ${item.context}${item.note ? ` | ${item.note}` : ''}`).join('\n')
+    : '- 暂无手动标记的记录';
+  return [
+    '复诊沟通摘要（近 7 天）',
+    `统计区间：${formatShortDate(isoDay(6))} 至 ${formatShortDate(isoDay())}`,
+    '',
+    `血糖记录：${recent.length} 条`,
+    values.length ? `记录均值：${average} mmol/L` : '记录均值：暂无记录',
+    '',
+    '测量明细',
+    details,
+    '',
+    '希望复诊时讨论的记录（由我手动标记）',
+    flaggedLines,
+    '',
+    '复诊时可参考的问题：',
+    '- 哪些测量时点适合我？',
+    '- 近期生活或用药变化是否需要纳入解读？',
+    '',
+    '说明：记录均值仅整理已录入数据，不代表个人治疗目标或诊断结论。'
+  ].join('\n');
+}
+function download(text) {
+  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `复诊沟通摘要-${isoDay()}.txt`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast('摘要已下载');
+}
+
+/* ---------- 弹窗表单 ---------- */
+function openDialog(mode) {
+  const dialog = $('#app-dialog');
+  const fields = $('#dialog-fields');
+  const submit = $('#dialog-submit');
+  const form = $('#dialog-form');
+  form.dataset.mode = mode;
+  submit.dataset.download = 'false';
+  if (mode === 'reading') {
+    $('#dialog-eyebrow').textContent = '个人健康空间 / 血糖';
+    $('#dialog-title').textContent = '记录血糖';
+    submit.textContent = '保存记录';
+    fields.innerHTML = `
+      <div class="form-grid">
+        <div class="form-field"><label for="f-value">血糖值 (mmol/L) *</label><input id="f-value" name="value" type="number" min="0" max="80" step="0.1" required placeholder="例如 7.2"></div>
+        <div class="form-field"><label for="f-context">测量时点 *</label><select id="f-context" name="context" required><option value="">请选择</option><option>空腹</option><option>早餐前</option><option>早餐后</option><option>午餐前</option><option>午餐后</option><option>晚餐前</option><option>晚餐后</option><option>睡前</option><option>其他</option></select></div>
+        <div class="form-field"><label for="f-date">日期 *</label><input id="f-date" name="date" type="date" value="${isoDay()}" max="${isoDay()}" required></div>
+        <div class="form-field"><label for="f-time">时间 *</label><input id="f-time" name="time" type="time" value="${new Date().toTimeString().slice(0, 5)}" required></div>
+      </div>
+      <div class="form-field"><label for="f-note">备注</label><textarea id="f-note" name="note" maxlength="300" placeholder="例如餐食、活动、身体感受"></textarea></div>
+      <p class="form-hint">记录用于个人回顾与复诊沟通，不会自动判断是否异常。</p>`;
+  } else if (mode === 'meal') {
+    $('#dialog-eyebrow').textContent = '个人健康空间 / 餐食观察';
+    $('#dialog-title').textContent = '记录一餐';
+    submit.textContent = '保存餐食';
+    fields.innerHTML = `
+      <div class="form-grid">
+        <div class="form-field"><label for="f-type">餐次 *</label><select id="f-type" name="type"><option>早餐</option><option>午餐</option><option>晚餐</option><option>加餐</option></select></div>
+        <div class="form-field"><label for="f-name">餐食名称 *</label><input id="f-name" name="name" required maxlength="60" placeholder="例如：杂粮饭 · 清蒸鱼"></div>
+        <div class="form-field"><label for="f-date">日期 *</label><input id="f-date" name="date" type="date" value="${isoDay()}" max="${isoDay()}" required></div>
+        <div class="form-field"><label for="f-time">时间 *</label><input id="f-time" name="time" type="time" value="${new Date().toTimeString().slice(0, 5)}" required></div>
+      </div>
+      <div class="form-field"><label for="f-foods">食物与份量</label><textarea id="f-foods" name="foods" maxlength="300" placeholder="按自己的习惯简单记下即可"></textarea></div>
+      <div class="form-grid">
+        <div class="form-field"><label for="f-glucose">餐后测量值 (mmol/L)</label><input id="f-glucose" name="glucose" type="number" min="0" max="80" step="0.1" placeholder="可稍后补充"></div>
+        <div class="form-field"><label for="f-meal-note">备注</label><input id="f-meal-note" name="note" maxlength="100" placeholder="活动、感受等"></div>
+      </div>
+      <p class="form-hint">餐食记录帮助回忆生活背景，不用于推断因果或生成饮食处方。</p>`;
+  } else if (mode === 'summary') {
+    $('#dialog-eyebrow').textContent = '个人健康空间 / 复诊准备';
+    $('#dialog-title').textContent = '复诊摘要';
+    submit.textContent = '下载摘要';
+    submit.dataset.download = 'true';
+    fields.innerHTML = `<p class="form-hint">以下内容由已录入数据整理，供你与医护人员沟通；不是诊断或治疗建议。</p><div class="summary-output" id="summary-output">${esc(summaryText())}</div>`;
+  } else if (mode === 'member') {
+    $('#dialog-eyebrow').textContent = '家庭协作 / 成员';
+    $('#dialog-title').textContent = '添加协作成员';
+    submit.textContent = '添加成员';
+    fields.innerHTML = '<div class="form-field"><label for="f-member-name">家人称呼 *</label><input id="f-member-name" name="name" required maxlength="24" placeholder="例如：女儿"></div><div class="form-field"><label for="f-member-relation">关系</label><select id="f-member-relation" name="relation"><option>家人</option><option>伴侣</option><option>子女</option><option>其他照护者</option></select></div><p class="form-hint">此操作只在当前浏览器添加协作显示，不会向对方发送邀请。</p>';
+  } else if (mode === 'reminder') {
+    $('#dialog-eyebrow').textContent = '家庭协作 / 提醒';
+    $('#dialog-title').textContent = '新建家庭提醒';
+    submit.textContent = '保存提醒';
+    const options = familyMembers.map(member => `<option value="${esc(member.id)}">${esc(member.name)}</option>`).join('');
+    fields.innerHTML = `<div class="form-field"><label for="f-reminder-title">提醒内容 *</label><input id="f-reminder-title" name="title" required maxlength="60" placeholder="例如：整理复诊时想讨论的问题"></div><div class="form-grid"><div class="form-field"><label for="f-reminder-date">日期 *</label><input id="f-reminder-date" name="date" type="date" value="${isoDay()}" required></div><div class="form-field"><label for="f-reminder-assignee">协作成员</label><select id="f-reminder-assignee" name="assignee">${options}</select></div></div><p class="form-hint">可用于安排测量记录、复诊准备等日常事项；不包含用药剂量建议。</p>`;
   }
   dialog.showModal();
+  const firstField = fields.querySelector('input:not([type="hidden"]), select, textarea');
+  (firstField || submit).focus();
 }
-function closeDialog(){$('#app-dialog').close();$('#dialog-submit').dataset.download='false';}
-function refresh(){persist();renderMetrics();renderReadings();renderRecent();renderMeals();renderFamily();}
-$('#today-label').textContent=new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'long',day:'numeric',weekday:'long'}).format(now);
-$('#welcome-date').textContent=`${new Intl.DateTimeFormat('zh-CN',{weekday:'long'}).format(now)} · 个人健康空间`;
-$$('.nav-item').forEach(button=>button.addEventListener('click',()=>switchView(button.dataset.view)));
-$$('[data-navigate]').forEach(button=>button.addEventListener('click',()=>switchView(button.dataset.navigate)));
-$$('[data-action="add-reading"]').forEach(button=>button.addEventListener('click',()=>openDialog('reading')));
-$$('[data-action="add-meal"]').forEach(button=>button.addEventListener('click',()=>openDialog('meal')));
-$$('[data-action="make-summary"]').forEach(button=>button.addEventListener('click',()=>openDialog('summary')));
-$$('[data-action="add-member"]').forEach(button=>button.addEventListener('click',()=>openDialog('member')));
-$$('[data-action="add-reminder"]').forEach(button=>button.addEventListener('click',()=>openDialog('reminder')));
-$$('[data-action="close-dialog"]').forEach(button=>button.addEventListener('click',closeDialog));
-$('#dialog-form').addEventListener('submit',event=>{
-  event.preventDefault();const submit=$('#dialog-submit');if(submit.dataset.download==='true'){download($('#summary-output').textContent);closeDialog();return;}
-  const data=Object.fromEntries(new FormData(event.currentTarget).entries());
-  if(event.currentTarget.dataset.mode==='reading'){readings.push({id:`r${Date.now()}`,date:data.date,time:data.time,value:Number(data.value),context:data.context,note:data.note.trim()});closeDialog();refresh();toast('血糖记录已保存');}
-  if(event.currentTarget.dataset.mode==='meal'){meals.push({id:`m${Date.now()}`,date:data.date,time:data.time,type:data.type,name:data.name.trim(),foods:data.foods.trim(),glucose:data.glucose,note:data.note.trim()});closeDialog();refresh();toast('餐食记录已保存');}
-  if(event.currentTarget.dataset.mode==='member'){familyMembers.push({id:`member-${Date.now()}`,name:data.name.trim(),relation:data.relation});closeDialog();refresh();toast('协作成员已添加');}
-  if(event.currentTarget.dataset.mode==='reminder'){familyReminders.push({id:`reminder-${Date.now()}`,title:data.title.trim(),date:data.date,assignee:data.assignee,done:false});closeDialog();refresh();toast('家庭提醒已保存');}
+function closeDialog() {
+  $('#app-dialog').close();
+  $('#dialog-submit').dataset.download = 'false';
+}
+
+/* ---------- 视图与刷新 ---------- */
+function switchView(view) {
+  $$('.view-panel').forEach(panel => panel.classList.toggle('active', panel.id === `view-${view}`));
+  $$('.nav-item').forEach(button => {
+    const active = button.dataset.view === view;
+    button.classList.toggle('active', active);
+    if (active) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  });
+  const button = $(`.nav-item[data-view="${view}"]`);
+  $('#topbar-title').textContent = view === 'family' ? '家庭协作与提醒' : button ? button.textContent.trim() : '今日总览';
+  if (location.hash !== `#${view}`) history.replaceState(null, '', `#${view}`);
+  renderChart(lastWeek());
+}
+function syncMealFilter() {
+  $$('.segment').forEach(button => {
+    const active = button.dataset.mealFilter === mealFilter;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+}
+function setMealFilter(filter) {
+  mealFilter = filter;
+  syncMealFilter();
+  renderMeals();
+}
+const safeRender = (label, render) => {
+  try {
+    render();
+  } catch (error) {
+    console.error(`[澄糖] ${label}渲染失败`, error);
+  }
+};
+function refresh() {
+  persist();
+  safeRender('指标', renderMetrics);
+  safeRender('记录表', renderReadings);
+  safeRender('最近动态', renderRecent);
+  safeRender('餐食', renderMeals);
+  safeRender('家庭协作', renderFamily);
+}
+
+/* ---------- 初始化与事件 ---------- */
+renderDateHeader();
+$$('.nav-item').forEach(button => button.addEventListener('click', () => switchView(button.dataset.view)));
+$$('[data-navigate]').forEach(button => button.addEventListener('click', () => switchView(button.dataset.navigate)));
+$$('[data-action="add-reading"]').forEach(button => button.addEventListener('click', () => openDialog('reading')));
+$$('[data-action="add-meal"]').forEach(button => button.addEventListener('click', () => openDialog('meal')));
+$$('[data-action="make-summary"]').forEach(button => button.addEventListener('click', () => openDialog('summary')));
+$$('[data-action="add-member"]').forEach(button => button.addEventListener('click', () => openDialog('member')));
+$$('[data-action="add-reminder"]').forEach(button => button.addEventListener('click', () => openDialog('reminder')));
+$$('[data-action="close-dialog"]').forEach(button => button.addEventListener('click', closeDialog));
+
+$('#dialog-fields').addEventListener('input', event => {
+  if (event.target && typeof event.target.setCustomValidity === 'function') event.target.setCustomValidity('');
 });
-$('#reading-search').addEventListener('input',renderReadings);
-$('#reading-table-body').addEventListener('click',event=>{const flag=event.target.closest('[data-followup]');if(flag){const item=readings.find(entry=>entry.id===flag.dataset.followup);if(item)item.followUp=!item.followUp;refresh();toast(item?.followUp?'已加入复诊讨论提醒':'已取消复诊讨论提醒');return;}const button=event.target.closest('[data-delete-reading]');if(!button)return;readings=readings.filter(item=>item.id!==button.dataset.deleteReading);refresh();toast('记录已删除');});
-$$('[data-meal-filter]').forEach(button=>button.addEventListener('click',()=>{mealFilter=button.dataset.mealFilter;$$('.segment').forEach(item=>item.classList.toggle('active',item===button));renderMeals();}));
-$('#family-reminder-list').addEventListener('change',event=>{const input=event.target.closest('[data-toggle-reminder]');if(!input)return;const reminder=familyReminders.find(item=>item.id===input.dataset.toggleReminder);if(reminder){reminder.done=input.checked;refresh();}});
-$('#flagged-reading-list').addEventListener('click',event=>{if(event.target.closest('[data-navigate="records"]'))switchView('records');});
-$('#app-dialog').addEventListener('click',event=>{if(event.target===$('#app-dialog'))closeDialog();});
-window.addEventListener('hashchange',()=>{const view=location.hash.slice(1);if(view==='clinic')switchView('family');else if(['overview','records','meals','family'].includes(view))switchView(view);});
-const initialView=location.hash.slice(1);if(initialView==='clinic')switchView('family');else if(['overview','records','meals','family'].includes(initialView))switchView(initialView);
-let hasDemoSession=false;
-try{hasDemoSession=sessionStorage.getItem('chengTangDemoSession')==='patient';}catch{toast('当前浏览器无法读取演示登录状态');}
-$('#login-screen').hidden=hasDemoSession;
-$('#app-shell').hidden=!hasDemoSession;
-$('#demo-login-form').addEventListener('submit',event=>{event.preventDefault();try{sessionStorage.setItem('chengTangDemoSession','patient');}catch{toast('当前浏览器无法保存演示登录状态');return;}$('#login-screen').hidden=true;$('#app-shell').hidden=false;switchView('overview');});
-$('#logout-button').addEventListener('click',()=>{try{sessionStorage.removeItem('chengTangDemoSession');}catch{toast('当前浏览器无法清除演示登录状态');}$('#app-shell').hidden=true;$('#login-screen').hidden=false;});
-window.addEventListener('resize',()=>renderChart(lastWeek()));
+
+$('#dialog-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const submit = $('#dialog-submit');
+  const mode = form.dataset.mode;
+  if (submit.dataset.download === 'true') {
+    download($('#summary-output').textContent);
+    closeDialog();
+    return;
+  }
+  const data = Object.fromEntries(new FormData(form).entries());
+  const requireText = (field, message) => {
+    const input = form.elements[field];
+    const value = cleanLine(data[field], 80);
+    if (!value) {
+      if (input) {
+        input.setCustomValidity(message);
+        input.reportValidity();
+        input.focus();
+      } else {
+        toast(message);
+      }
+      return null;
+    }
+    if (input) input.setCustomValidity('');
+    return value;
+  };
+  if (mode === 'reading') {
+    const value = toNumber(data.value);
+    if (!Number.isFinite(value) || value < 0 || value > 80 || !isIsoDate(data.date) || !isTime(data.time) || !data.context) {
+      toast('请检查血糖值、日期和时间');
+      return;
+    }
+    readings.push({
+      id: createId('r'),
+      date: data.date,
+      time: data.time,
+      value,
+      context: cleanLine(data.context, 20),
+      note: cleanNote(data.note, 300),
+      followUp: false
+    });
+    closeDialog();
+    refresh();
+    toast('血糖记录已保存');
+    return;
+  }
+  if (mode === 'meal') {
+    const name = requireText('name', '请填写餐食名称');
+    if (!name) return;
+    if (!isIsoDate(data.date) || !isTime(data.time) || !MEAL_TYPES.includes(data.type)) {
+      toast('请检查餐食信息');
+      return;
+    }
+    const glucoseText = String(data.glucose ?? '').trim();
+    const glucose = glucoseText === '' ? null : toNumber(glucoseText);
+    if (glucose !== null && (!Number.isFinite(glucose) || glucose < 0 || glucose > 80)) {
+      const input = form.elements.glucose;
+      if (input) {
+        input.setCustomValidity('请输入 0–80 之间的数值');
+        input.reportValidity();
+        input.focus();
+      }
+      return;
+    }
+    meals.push({
+      id: createId('m'),
+      date: data.date,
+      time: data.time,
+      type: data.type,
+      name,
+      foods: cleanNote(data.foods, 300),
+      glucose,
+      note: cleanNote(data.note, 200)
+    });
+    mealFilter = 'all';
+    syncMealFilter();
+    closeDialog();
+    refresh();
+    toast('餐食记录已保存');
+    return;
+  }
+  if (mode === 'member') {
+    const name = requireText('name', '请填写家人称呼');
+    if (!name) return;
+    familyMembers.push({
+      id: createId('member'),
+      name,
+      relation: cleanLine(data.relation, 20) || '家人'
+    });
+    closeDialog();
+    refresh();
+    toast('协作成员已添加');
+    return;
+  }
+  if (mode === 'reminder') {
+    const title = requireText('title', '请填写提醒内容');
+    if (!title) return;
+    if (!isIsoDate(data.date)) {
+      toast('请选择有效的提醒日期');
+      return;
+    }
+    const assignee = familyMembers.some(member => member.id === data.assignee) ? data.assignee : 'self';
+    familyReminders.push({
+      id: createId('reminder'),
+      title,
+      date: data.date,
+      assignee,
+      done: false
+    });
+    closeDialog();
+    refresh();
+    toast('家庭提醒已保存');
+  }
+});
+
+$('#reading-search').addEventListener('input', renderReadings);
+
+$('#reading-table-body').addEventListener('click', event => {
+  const flag = event.target.closest('[data-followup]');
+  if (flag) {
+    const item = readings.find(entry => entry.id === flag.dataset.followup);
+    if (!item) return;
+    item.followUp = !item.followUp;
+    refresh();
+    const restored = [...document.querySelectorAll('[data-followup]')].find(button => button.dataset.followup === item.id);
+    if (restored) restored.focus();
+    toast(item.followUp ? '已加入复诊讨论提醒' : '已取消复诊讨论提醒');
+    return;
+  }
+  const button = event.target.closest('[data-delete-reading]');
+  if (!button) return;
+  const item = readings.find(entry => entry.id === button.dataset.deleteReading);
+  if (!item) return;
+  if (!window.confirm(`确定删除 ${dateLabel(item)} 的 ${item.value.toFixed(1)} mmol/L 记录吗？删除后无法恢复。`)) return;
+  readings = readings.filter(entry => entry.id !== item.id);
+  refresh();
+  toast('记录已删除');
+});
+
+$('#meal-list').addEventListener('click', event => {
+  const button = event.target.closest('[data-delete-meal]');
+  if (!button) return;
+  const meal = meals.find(item => item.id === button.dataset.deleteMeal);
+  if (!meal) return;
+  if (!window.confirm(`确定删除 ${dateLabel(meal)} 的${meal.type}记录“${meal.name}”吗？删除后无法恢复。`)) return;
+  meals = meals.filter(item => item.id !== meal.id);
+  refresh();
+  toast('餐食记录已删除');
+});
+
+$$('[data-meal-filter]').forEach(button => button.addEventListener('click', () => setMealFilter(button.dataset.mealFilter)));
+
+$('#family-reminder-list').addEventListener('change', event => {
+  const input = event.target.closest('[data-toggle-reminder]');
+  if (!input) return;
+  const reminder = familyReminders.find(item => item.id === input.dataset.toggleReminder);
+  if (!reminder) return;
+  reminder.done = input.checked;
+  refresh();
+  const restored = [...document.querySelectorAll('[data-toggle-reminder]')].find(el => el.dataset.toggleReminder === reminder.id);
+  if (restored) restored.focus();
+});
+$('#family-reminder-list').addEventListener('click', event => {
+  const button = event.target.closest('[data-delete-reminder]');
+  if (!button) return;
+  const reminder = familyReminders.find(item => item.id === button.dataset.deleteReminder);
+  if (!reminder) return;
+  if (!window.confirm(`确定删除提醒“${reminder.title}”吗？`)) return;
+  familyReminders = familyReminders.filter(item => item.id !== reminder.id);
+  refresh();
+  toast('提醒已删除');
+});
+$('#family-members').addEventListener('click', event => {
+  const button = event.target.closest('[data-delete-member]');
+  if (!button) return;
+  const member = familyMembers.find(item => item.id === button.dataset.deleteMember);
+  if (!member || member.id === 'self') return;
+  if (!window.confirm(`确定移除协作成员“${member.name}”吗？分配给该成员的提醒会转交给我。`)) return;
+  familyMembers = familyMembers.filter(item => item.id !== member.id);
+  familyReminders = familyReminders.map(item => (
+    item.assignee === member.id ? { ...item, assignee: 'self' } : item
+  ));
+  refresh();
+  toast('协作成员已移除');
+});
+$('#flagged-reading-list').addEventListener('click', event => {
+  if (event.target.closest('[data-navigate="records"]')) switchView('records');
+});
+$('#app-dialog').addEventListener('click', event => {
+  if (event.target === $('#app-dialog')) closeDialog();
+});
+
+const initialView = location.hash.slice(1);
+if (VALID_VIEWS.includes(initialView)) switchView(initialView);
+window.addEventListener('hashchange', () => {
+  const view = location.hash.slice(1);
+  if (VALID_VIEWS.includes(view)) switchView(view);
+});
+window.addEventListener('resize', () => renderChart(lastWeek()));
+
+let hasDemoSession = false;
+try {
+  hasDemoSession = sessionStorage.getItem(KEYS.session) === 'patient';
+} catch {
+  toast('当前浏览器无法读取演示登录状态');
+}
+$('#login-screen').hidden = hasDemoSession;
+$('#app-shell').hidden = !hasDemoSession;
+$('#demo-login-form').addEventListener('submit', event => {
+  event.preventDefault();
+  try {
+    sessionStorage.setItem(KEYS.session, 'patient');
+  } catch {
+    toast('当前浏览器无法保存演示登录状态');
+    return;
+  }
+  $('#login-screen').hidden = true;
+  $('#app-shell').hidden = false;
+  switchView('overview');
+});
+$('#logout-button').addEventListener('click', () => {
+  try {
+    sessionStorage.removeItem(KEYS.session);
+  } catch {
+    toast('当前浏览器无法清除演示登录状态');
+  }
+  $('#app-shell').hidden = true;
+  $('#login-screen').hidden = false;
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) checkDateChange();
+});
+setInterval(checkDateChange, 60 * 1000);
+
+syncMealFilter();
 refresh();
