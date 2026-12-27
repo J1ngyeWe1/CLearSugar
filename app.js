@@ -4,6 +4,8 @@
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const MEAL_TYPES = ['早餐', '午餐', '晚餐', '加餐'];
+const PORTIONS = ['少', '适中', '多'];
+const MAX_MEAL_ITEMS = 12;
 const VALID_VIEWS = ['overview', 'records', 'meals', 'family'];
 const APPOINTMENT = { month: 1, day: 8, time: '09:30' };
 
@@ -75,10 +77,10 @@ const initialReadings = [
   { id: 'r7', date: isoDay(6), time: '07:55', value: 6.2, context: '空腹', note: '睡眠一般', followUp: false }
 ];
 const initialMeals = [
-  { id: 'm1', date: isoDay(0), time: '07:30', type: '早餐', name: '燕麦牛奶 · 水煮蛋', foods: '即食燕麦、牛奶、水煮蛋、半根香蕉', glucose: null, note: '早餐后 2 小时测量待补充' },
-  { id: 'm2', date: isoDay(1), time: '12:20', type: '午餐', name: '杂粮饭 · 清蒸鱼', foods: '杂粮饭、清蒸鱼、西兰花', glucose: 7.4, note: '餐后散步 20 分钟' },
-  { id: 'm3', date: isoDay(2), time: '18:45', type: '晚餐', name: '番茄鸡蛋面', foods: '面条、番茄、鸡蛋、青菜', glucose: 8.0, note: '与家人一起用餐' },
-  { id: 'm4', date: isoDay(3), time: '15:10', type: '加餐', name: '原味酸奶 · 杏仁', foods: '无糖酸奶、少量杏仁', glucose: null, note: '餐后记录未填写' }
+  { id: 'm1', date: isoDay(0), time: '07:30', type: '早餐', name: '燕麦牛奶 · 水煮蛋', foods: '即食燕麦（适中）、牛奶（适中）、水煮蛋（适中）、香蕉（少）', items: [{ name: '即食燕麦', portion: '适中' }, { name: '牛奶', portion: '适中' }, { name: '水煮蛋', portion: '适中' }, { name: '香蕉', portion: '少' }], glucose: null, note: '早餐后 2 小时测量待补充', photo: false },
+  { id: 'm2', date: isoDay(1), time: '12:20', type: '午餐', name: '杂粮饭 · 清蒸鱼', foods: '杂粮饭（适中）、清蒸鱼（适中）、西兰花（适中）', items: [{ name: '杂粮饭', portion: '适中' }, { name: '清蒸鱼', portion: '适中' }, { name: '西兰花', portion: '适中' }], glucose: 7.4, note: '餐后散步 20 分钟', photo: false },
+  { id: 'm3', date: isoDay(2), time: '18:45', type: '晚餐', name: '番茄鸡蛋面', foods: '面条（适中）、番茄（适中）、鸡蛋（适中）、青菜（少）', items: [{ name: '面条', portion: '适中' }, { name: '番茄', portion: '适中' }, { name: '鸡蛋', portion: '适中' }, { name: '青菜', portion: '少' }], glucose: 8.0, note: '与家人一起用餐', photo: false },
+  { id: 'm4', date: isoDay(3), time: '15:10', type: '加餐', name: '原味酸奶 · 杏仁', foods: '无糖酸奶（适中）、杏仁（少）', items: [{ name: '无糖酸奶', portion: '适中' }, { name: '杏仁', portion: '少' }], glucose: null, note: '餐后记录未填写', photo: false }
 ];
 const DEFAULT_MEMBERS = [
   { id: 'self', name: '我（林女士）', relation: '本人' },
@@ -122,10 +124,21 @@ function sanitizeMeals(raw) {
       time: item.time,
       type,
       name,
-      foods: cleanNote(item.foods, 300),
+      foods: cleanNote(item.foods, 400),
+      items: sanitizeMealItems(item.items),
       glucose: Number.isFinite(glucose) && glucose >= 0 && glucose <= 80 ? glucose : null,
-      note: cleanNote(item.note, 200)
+      note: cleanNote(item.note, 200),
+      photo: item.photo === true
     }];
+  });
+}
+function sanitizeMealItems(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, MAX_MEAL_ITEMS).flatMap(item => {
+    if (!item || typeof item !== 'object') return [];
+    const name = cleanLine(item.name, 40);
+    if (!name) return [];
+    return [{ name, portion: PORTIONS.includes(item.portion) ? item.portion : '适中' }];
   });
 }
 function sanitizeMembers(raw) {
@@ -185,6 +198,9 @@ let familyReminders = loadCollection(KEYS.reminders, initialReminders, raw => sa
 let mealFilter = 'all';
 let toastTimer;
 let renderedDate = isoDay();
+let pendingMealPhoto = null;
+let photoReadToken = 0;
+const photoCache = new Map();
 
 const toast = message => {
   const el = $('#toast');
@@ -204,6 +220,142 @@ const persist = () => {
     toast('当前浏览器无法保存本地数据');
   }
 };
+
+/* ---------- 餐食照片：只保存在本机 IndexedDB，不上传 ---------- */
+const PHOTO_DB = 'chengTangMedia';
+const PHOTO_STORE = 'mealPhotos';
+const MAX_PHOTO_EDGE = 1024;
+const MAX_PHOTO_INPUT = 15 * 1024 * 1024;
+let photoDbPromise = null;
+
+function openPhotoDb() {
+  if (photoDbPromise) return photoDbPromise;
+  photoDbPromise = new Promise((resolve, reject) => {
+    if (!('indexedDB' in window)) {
+      reject(new Error('unsupported'));
+      return;
+    }
+    let request;
+    try {
+      request = indexedDB.open(PHOTO_DB, 1);
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(PHOTO_STORE)) db.createObjectStore(PHOTO_STORE);
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error('open-failed'));
+    request.onblocked = () => reject(new Error('blocked'));
+  }).catch(error => {
+    photoDbPromise = null;
+    throw error;
+  });
+  return photoDbPromise;
+}
+function photoTransaction(mode, task) {
+  return openPhotoDb().then(db => new Promise((resolve, reject) => {
+    let tx;
+    try {
+      tx = db.transaction(PHOTO_STORE, mode);
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let request;
+    try {
+      request = task(tx.objectStore(PHOTO_STORE));
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    tx.oncomplete = () => resolve(request ? request.result : undefined);
+    tx.onerror = () => reject(tx.error || new Error('transaction-failed'));
+    tx.onabort = () => reject(tx.error || new Error('transaction-aborted'));
+  }));
+}
+const saveMealPhoto = (id, dataUrl) => photoTransaction('readwrite', store => store.put(dataUrl, id));
+const deleteMealPhoto = id => photoTransaction('readwrite', store => store.delete(id));
+
+function readPhotoFile(file) {
+  return new Promise((resolve, reject) => {
+    if (!file || !/^image\//.test(file.type)) {
+      reject(new Error('type'));
+      return;
+    }
+    if (file.size > MAX_PHOTO_INPUT) {
+      reject(new Error('size'));
+      return;
+    }
+    const objectUrl = URL.createObjectURL(file);
+    const image = new Image();
+    image.onload = () => {
+      URL.revokeObjectURL(objectUrl);
+      try {
+        const width = image.naturalWidth || image.width;
+        const height = image.naturalHeight || image.height;
+        if (!width || !height) throw new Error('decode');
+        const scale = Math.min(1, MAX_PHOTO_EDGE / Math.max(width, height));
+        const targetWidth = Math.max(1, Math.round(width * scale));
+        const targetHeight = Math.max(1, Math.round(height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = targetWidth;
+        canvas.height = targetHeight;
+        const context = canvas.getContext('2d');
+        if (!context) throw new Error('canvas');
+        context.fillStyle = '#ffffff';
+        context.fillRect(0, 0, targetWidth, targetHeight);
+        context.drawImage(image, 0, 0, targetWidth, targetHeight);
+        resolve(canvas.toDataURL('image/jpeg', 0.78));
+      } catch (error) {
+        reject(error);
+      }
+    };
+    image.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('decode'));
+    };
+    image.src = objectUrl;
+  });
+}
+
+async function loadMealPhotos() {
+  let stored;
+  try {
+    const db = await openPhotoDb();
+    stored = await new Promise((resolve, reject) => {
+      const tx = db.transaction(PHOTO_STORE, 'readonly');
+      const store = tx.objectStore(PHOTO_STORE);
+      const keysRequest = store.getAllKeys();
+      const valuesRequest = store.getAll();
+      tx.oncomplete = () => resolve(keysRequest.result.map((key, index) => [key, valuesRequest.result[index]]));
+      tx.onerror = () => reject(tx.error || new Error('transaction-failed'));
+      tx.onabort = () => reject(tx.error || new Error('transaction-aborted'));
+    });
+  } catch {
+    return;
+  }
+  const known = new Set(meals.map(meal => meal.id));
+  stored.forEach(([key, value]) => {
+    if (known.has(key) && typeof value === 'string' && value) {
+      photoCache.set(key, value);
+    } else if (!known.has(key)) {
+      deleteMealPhoto(key).catch(() => {});
+    }
+  });
+  let changed = false;
+  meals.forEach(meal => {
+    const hasPhoto = photoCache.has(meal.id);
+    if (meal.photo !== hasPhoto) {
+      meal.photo = hasPhoto;
+      changed = true;
+    }
+  });
+  if (changed) persist();
+  renderMeals();
+}
 
 /* ---------- 数据读取辅助 ---------- */
 const sortedReadings = () => [...readings].sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
@@ -345,18 +497,30 @@ function renderRecent() {
     : '添加餐食记录后，这里会显示最近一次观察。';
   $('.meal-feature .inline-action').innerHTML = meal ? '补充餐后记录 <span>→</span>' : '记录一餐 <span>→</span>';
 }
+function mealItemsMarkup(item) {
+  const items = Array.isArray(item.items) ? item.items : [];
+  if (items.length) {
+    return `<ul class="meal-foods">${items.map(food => (
+      `<li><span>${esc(food.name)}</span><em class="portion">${esc(food.portion)}</em></li>`
+    )).join('')}</ul>`;
+  }
+  return `<p class="meal-foods-text">${esc(item.foods || '未填写餐食内容')}</p>`;
+}
 function renderMeals() {
   const ordered = [...meals].sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
   const items = mealFilter === 'all' ? ordered : ordered.filter(item => item.type === mealFilter);
-  $('#meal-list').innerHTML = items.length ? items.map(item => `
+  $('#meal-list').innerHTML = items.length ? items.map(item => {
+    const photo = item.photo ? photoCache.get(item.id) : '';
+    return `
     <article class="meal-card">
       <div class="meal-card-header">
         <span class="meal-type-mark">${esc(item.type.slice(0, 1))}</span>
         <div><strong>${esc(item.name)}</strong><small>${esc(dateLabel(item))} · ${esc(item.type)}</small></div>
         <button class="row-more" type="button" data-delete-meal="${esc(item.id)}" aria-label="删除 ${esc(dateLabel(item))} 的${esc(item.type)}记录">×</button>
       </div>
+      ${photo ? `<button class="meal-photo-button" type="button" data-view-photo="${esc(item.id)}" aria-label="查看 ${esc(dateLabel(item))} ${esc(item.name)} 的餐食照片"><img src="${esc(photo)}" alt="" loading="lazy"></button>` : ''}
       <div class="meal-card-body">
-        <p>${esc(item.foods || '未填写餐食内容')}</p>
+        ${mealItemsMarkup(item)}
         <p class="meal-note">${esc(item.note || '暂无备注')}</p>
       </div>
       <div class="meal-glucose">
@@ -364,7 +528,8 @@ function renderMeals() {
         ${item.glucose !== null ? `<strong>${item.glucose.toFixed(1)} mmol/L</strong>` : '<strong class="meal-pending">尚未补充</strong>'}
       </div>
     </article>
-  `).join('') : '<article class="panel empty-row">这个分类还没有记录</article>';
+  `;
+  }).join('') : '<article class="panel empty-row">这个分类还没有记录</article>';
 }
 function renderFamily() {
   $('#family-members').innerHTML = familyMembers.map(member => `
@@ -491,6 +656,35 @@ function download(text) {
 }
 
 /* ---------- 弹窗表单 ---------- */
+const itemRowMarkup = () => `
+  <div class="item-row">
+    <input class="item-name" type="text" maxlength="40" placeholder="例如：杂粮饭" aria-label="食物名称" autocomplete="off">
+    <select class="item-portion" aria-label="份量">${PORTIONS.map(portion => `<option${portion === '适中' ? ' selected' : ''}>${portion}</option>`).join('')}</select>
+    <button class="item-remove" type="button" data-action="remove-item-row" aria-label="移除这项食物">×</button>
+  </div>`;
+function addItemRow(focus = true) {
+  const rows = $('#item-rows');
+  if (!rows) return;
+  if (rows.children.length >= MAX_MEAL_ITEMS) {
+    toast(`一餐最多记录 ${MAX_MEAL_ITEMS} 项食物`);
+    return;
+  }
+  rows.insertAdjacentHTML('beforeend', itemRowMarkup());
+  if (focus) {
+    const inputs = $$('.item-name', rows);
+    inputs[inputs.length - 1].focus();
+  }
+}
+function collectMealItems(form) {
+  return $$('.item-row', form).slice(0, MAX_MEAL_ITEMS).map(row => {
+    const nameInput = row.querySelector('.item-name');
+    const portionInput = row.querySelector('.item-portion');
+    return {
+      name: cleanLine(nameInput ? nameInput.value : '', 40),
+      portion: portionInput && PORTIONS.includes(portionInput.value) ? portionInput.value : '适中'
+    };
+  }).filter(item => item.name);
+}
 function openDialog(mode) {
   const dialog = $('#app-dialog');
   const fields = $('#dialog-fields');
@@ -498,6 +692,8 @@ function openDialog(mode) {
   const form = $('#dialog-form');
   form.dataset.mode = mode;
   submit.dataset.download = 'false';
+  pendingMealPhoto = null;
+  photoReadToken += 1;
   if (mode === 'reading') {
     $('#dialog-eyebrow').textContent = '个人健康空间 / 血糖';
     $('#dialog-title').textContent = '记录血糖';
@@ -518,16 +714,31 @@ function openDialog(mode) {
     fields.innerHTML = `
       <div class="form-grid">
         <div class="form-field"><label for="f-type">餐次 *</label><select id="f-type" name="type"><option>早餐</option><option>午餐</option><option>晚餐</option><option>加餐</option></select></div>
-        <div class="form-field"><label for="f-name">餐食名称 *</label><input id="f-name" name="name" required maxlength="60" placeholder="例如：杂粮饭 · 清蒸鱼"></div>
+        <div class="form-field"><label for="f-name">餐食名称（可留空）</label><input id="f-name" name="name" maxlength="60" placeholder="留空则用食物名生成"></div>
         <div class="form-field"><label for="f-date">日期 *</label><input id="f-date" name="date" type="date" value="${isoDay()}" max="${isoDay()}" required></div>
         <div class="form-field"><label for="f-time">时间 *</label><input id="f-time" name="time" type="time" value="${new Date().toTimeString().slice(0, 5)}" required></div>
       </div>
-      <div class="form-field"><label for="f-foods">食物与份量</label><textarea id="f-foods" name="foods" maxlength="300" placeholder="按自己的习惯简单记下即可"></textarea></div>
+      <div class="form-field">
+        <span class="field-label">餐食照片（可选）</span>
+        <label class="photo-picker"><input class="photo-input" id="f-photo" type="file" accept="image/*"><span>拍照 / 选择图片</span></label>
+        <div class="photo-preview" id="photo-preview" hidden>
+          <img id="photo-preview-img" alt="待保存的餐食照片预览">
+          <button class="photo-remove" type="button" data-action="remove-pending-photo">移除照片</button>
+        </div>
+        <p class="form-hint">照片只保存在当前浏览器的本机数据库中，不会上传，也不会自动识别。</p>
+      </div>
+      <fieldset class="item-fieldset">
+        <legend>食物与份量（可选）</legend>
+        <div class="item-rows" id="item-rows"></div>
+        <button class="item-add" type="button" data-action="add-item-row">＋ 添加食物</button>
+        <p class="form-hint">份量按自己的感觉选“少 / 适中 / 多”即可，不需要精确克数。</p>
+      </fieldset>
       <div class="form-grid">
         <div class="form-field"><label for="f-glucose">餐后测量值 (mmol/L)</label><input id="f-glucose" name="glucose" type="number" min="0" max="80" step="0.1" placeholder="可稍后补充"></div>
         <div class="form-field"><label for="f-meal-note">备注</label><input id="f-meal-note" name="note" maxlength="100" placeholder="活动、感受等"></div>
       </div>
       <p class="form-hint">餐食记录帮助回忆生活背景，不用于推断因果或生成饮食处方。</p>`;
+    addItemRow(false);
   } else if (mode === 'summary') {
     $('#dialog-eyebrow').textContent = '个人健康空间 / 复诊准备';
     $('#dialog-title').textContent = '复诊摘要';
@@ -551,6 +762,8 @@ function openDialog(mode) {
   (firstField || submit).focus();
 }
 function closeDialog() {
+  pendingMealPhoto = null;
+  photoReadToken += 1;
   $('#app-dialog').close();
   $('#dialog-submit').dataset.download = 'false';
 }
@@ -612,7 +825,75 @@ $('#dialog-fields').addEventListener('input', event => {
   if (event.target && typeof event.target.setCustomValidity === 'function') event.target.setCustomValidity('');
 });
 
-$('#dialog-form').addEventListener('submit', event => {
+$('#dialog-fields').addEventListener('change', async event => {
+  if (!event.target || event.target.id !== 'f-photo') return;
+  const input = event.target;
+  const file = input.files && input.files[0];
+  if (!file) return;
+  const token = ++photoReadToken;
+  try {
+    const dataUrl = await readPhotoFile(file);
+    if (token !== photoReadToken) return;
+    if ($('#dialog-form').dataset.mode !== 'meal' || !$('#photo-preview')) return;
+    pendingMealPhoto = dataUrl;
+    const preview = $('#photo-preview');
+    const previewImage = $('#photo-preview-img');
+    if (previewImage) previewImage.src = dataUrl;
+    if (preview) preview.hidden = false;
+    toast('照片已选好，保存后存入本机');
+  } catch (error) {
+    if (token !== photoReadToken) return;
+    input.value = '';
+    if (!pendingMealPhoto) {
+      const preview = $('#photo-preview');
+      const previewImage = $('#photo-preview-img');
+      if (previewImage) previewImage.removeAttribute('src');
+      if (preview) preview.hidden = true;
+    }
+    toast(error && error.message === 'size' ? '图片超过 15 MB，请换一张小一些的' : '无法读取这张图片，请换一张 JPG 或 PNG 图片');
+  }
+});
+
+$('#dialog-fields').addEventListener('click', event => {
+  if (event.target.closest('[data-action="add-item-row"]')) {
+    addItemRow(true);
+    return;
+  }
+  const removeRow = event.target.closest('[data-action="remove-item-row"]');
+  if (removeRow) {
+    const row = removeRow.closest('.item-row');
+    const rows = $('#item-rows');
+    if (!row || !rows) return;
+    if (rows.children.length <= 1) {
+      const nameInput = row.querySelector('.item-name');
+      const portionInput = row.querySelector('.item-portion');
+      if (nameInput) {
+        nameInput.value = '';
+        nameInput.focus();
+      }
+      if (portionInput) portionInput.value = '适中';
+    } else {
+      const neighbor = row.nextElementSibling || row.previousElementSibling;
+      row.remove();
+      const target = (neighbor && neighbor.querySelector('.item-name')) || $('.item-add', $('#dialog-fields'));
+      if (target) target.focus();
+    }
+    return;
+  }
+  if (event.target.closest('[data-action="remove-pending-photo"]')) {
+    pendingMealPhoto = null;
+    photoReadToken += 1;
+    const input = $('#f-photo');
+    const preview = $('#photo-preview');
+    const previewImage = $('#photo-preview-img');
+    if (input) input.value = '';
+    if (previewImage) previewImage.removeAttribute('src');
+    if (preview) preview.hidden = true;
+    if (input) input.focus();
+  }
+});
+
+$('#dialog-form').addEventListener('submit', async event => {
   event.preventDefault();
   const form = event.currentTarget;
   const submit = $('#dialog-submit');
@@ -660,12 +941,26 @@ $('#dialog-form').addEventListener('submit', event => {
     return;
   }
   if (mode === 'meal') {
-    const name = requireText('name', '请填写餐食名称');
-    if (!name) return;
     if (!isIsoDate(data.date) || !isTime(data.time) || !MEAL_TYPES.includes(data.type)) {
       toast('请检查餐食信息');
       return;
     }
+    const items = collectMealItems(form);
+    let name = cleanLine(data.name, 60);
+    if (!name && items.length) name = items.slice(0, 2).map(item => item.name).join(' · ').slice(0, 60);
+    if (!name) {
+      const input = form.elements.name;
+      const message = '请填写餐食名称，或至少添加一项食物';
+      if (input) {
+        input.setCustomValidity(message);
+        input.reportValidity();
+        input.focus();
+      } else {
+        toast(message);
+      }
+      return;
+    }
+    if (form.elements.name) form.elements.name.setCustomValidity('');
     const glucoseText = String(data.glucose ?? '').trim();
     const glucose = glucoseText === '' ? null : toNumber(glucoseText);
     if (glucose !== null && (!Number.isFinite(glucose) || glucose < 0 || glucose > 80)) {
@@ -677,21 +972,38 @@ $('#dialog-form').addEventListener('submit', event => {
       }
       return;
     }
-    meals.push({
+    const photo = pendingMealPhoto;
+    const meal = {
       id: createId('m'),
       date: data.date,
       time: data.time,
       type: data.type,
       name,
-      foods: cleanNote(data.foods, 300),
+      foods: items.map(item => `${item.name}（${item.portion}）`).join('、').slice(0, 400),
+      items,
       glucose,
-      note: cleanNote(data.note, 200)
-    });
+      note: cleanNote(data.note, 200),
+      photo: false
+    };
+    meals.push(meal);
     mealFilter = 'all';
     syncMealFilter();
     closeDialog();
     refresh();
-    toast('餐食记录已保存');
+    if (!photo) {
+      toast('餐食记录已保存');
+      return;
+    }
+    try {
+      await saveMealPhoto(meal.id, photo);
+      photoCache.set(meal.id, photo);
+      meal.photo = true;
+      persist();
+      renderMeals();
+      toast('餐食记录与照片已保存到本机');
+    } catch {
+      toast('餐食记录已保存，但照片未能存入本机');
+    }
     return;
   }
   if (mode === 'member') {
@@ -752,14 +1064,42 @@ $('#reading-table-body').addEventListener('click', event => {
   toast('记录已删除');
 });
 
+let photoDialogTrigger = null;
+function openPhotoDialog(src, alt, trigger) {
+  const dialog = $('#photo-dialog');
+  const image = $('#photo-dialog-img');
+  if (!dialog || !image) return;
+  photoDialogTrigger = trigger || null;
+  image.src = src;
+  image.alt = alt;
+  if (!dialog.open) dialog.showModal();
+  const close = $('.photo-dialog-close', dialog);
+  if (close) close.focus();
+}
+function closePhotoDialog() {
+  const dialog = $('#photo-dialog');
+  if (dialog && dialog.open) dialog.close();
+}
+
 $('#meal-list').addEventListener('click', event => {
+  const photoButton = event.target.closest('[data-view-photo]');
+  if (photoButton) {
+    const src = photoCache.get(photoButton.dataset.viewPhoto);
+    if (!src) return;
+    const meal = meals.find(item => item.id === photoButton.dataset.viewPhoto);
+    openPhotoDialog(src, meal ? `${meal.name} 的餐食照片` : '餐食照片', photoButton);
+    return;
+  }
   const button = event.target.closest('[data-delete-meal]');
   if (!button) return;
   const meal = meals.find(item => item.id === button.dataset.deleteMeal);
   if (!meal) return;
-  if (!window.confirm(`确定删除 ${dateLabel(meal)} 的${meal.type}记录“${meal.name}”吗？删除后无法恢复。`)) return;
+  const photoNote = meal.photo ? '照片也会一并删除，' : '';
+  if (!window.confirm(`确定删除 ${dateLabel(meal)} 的${meal.type}记录“${meal.name}”吗？${photoNote}删除后无法恢复。`)) return;
   meals = meals.filter(item => item.id !== meal.id);
+  photoCache.delete(meal.id);
   refresh();
+  if (meal.photo) deleteMealPhoto(meal.id).catch(() => {});
   toast('餐食记录已删除');
 });
 
@@ -803,6 +1143,20 @@ $('#flagged-reading-list').addEventListener('click', event => {
 });
 $('#app-dialog').addEventListener('click', event => {
   if (event.target === $('#app-dialog')) closeDialog();
+});
+$('#app-dialog').addEventListener('close', () => {
+  pendingMealPhoto = null;
+  $('#dialog-submit').dataset.download = 'false';
+});
+$('#photo-dialog').addEventListener('click', event => {
+  const dialog = $('#photo-dialog');
+  if (event.target === dialog || event.target.closest('[data-action="close-photo"]')) closePhotoDialog();
+});
+$('#photo-dialog').addEventListener('close', () => {
+  const image = $('#photo-dialog-img');
+  if (image) image.removeAttribute('src');
+  if (photoDialogTrigger && document.contains(photoDialogTrigger)) photoDialogTrigger.focus();
+  photoDialogTrigger = null;
 });
 
 const initialView = location.hash.slice(1);
@@ -850,3 +1204,4 @@ setInterval(checkDateChange, 60 * 1000);
 
 syncMealFilter();
 refresh();
+loadMealPhotos();
