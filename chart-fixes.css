@@ -1,0 +1,13 @@
+.chart-x-labels {
+  position: relative;
+  display: block;
+  height: 18px;
+  padding: 4px 0 0;
+}
+
+.chart-x-labels span {
+  position: absolute;
+  top: 4px;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
