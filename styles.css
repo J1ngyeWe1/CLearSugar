@@ -55,3 +55,99 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,te
 .appointment-clear{display:block;margin:-2px 0 0;color:#8a5a3c;text-decoration:underline}
 .metric-links{display:flex;flex-wrap:wrap;align-items:center;gap:0 12px}
 .metric-links .text-button{margin-top:6px}
+
+/* ---------- 复诊问题清单、标记原因与结构化摘要 ---------- */
+.questions-panel{padding:19px 20px 14px;margin-bottom:15px}
+.questions-panel .table-toolbar{padding-bottom:10px}
+.question-count{flex:none;display:inline-grid;place-items:center;min-width:24px;height:24px;padding:0 7px;border-radius:12px;background:#f1f5ea;color:#55713a;font:11px var(--mono)}
+.question-form{display:flex;gap:8px;align-items:center}
+.question-form input{flex:1;min-width:0;border:1px solid #dfe5dd;border-radius:3px;background:#fff;padding:9px 10px;font-size:11px;color:#354137}
+.question-form input:focus{outline:none;border-color:#95ad72;box-shadow:0 0 0 2px #b7d86b35}
+.question-form .button{flex:none}
+.question-list{list-style:none;margin:10px 0 0;padding:0}
+.question-item{display:flex;gap:9px;align-items:flex-start;padding:9px 0;border-top:1px solid #edf0eb}
+.question-index{flex:none;width:18px;height:18px;display:grid;place-items:center;border-radius:50%;background:#f4f1e5;color:#817448;font:9px var(--mono);margin-top:2px}
+.question-text{flex:1;min-width:0;font-size:11px;line-height:1.6;color:#354137;overflow-wrap:anywhere}
+.question-empty{padding:12px 0 2px;border-top:1px solid #edf0eb;font-size:10px;color:#929a90}
+.flag-summary{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:baseline;padding:11px 12px;margin:0 0 12px;border:1px solid #eef0ea;border-radius:3px;background:#f8faf5}
+.flag-summary strong{font:600 15px var(--mono);color:#354137}
+.flag-summary span{font-size:10px;color:#7f897f}
+.app-dialog.summary-mode{width:min(640px,calc(100vw - 28px))}
+.summary-output{white-space:normal;background:#f7f9f4;border:1px solid #e6ebe1;border-radius:3px;padding:16px 16px 12px;font:11px/1.7 var(--sans);color:#3f4b40;max-height:50vh;overflow:auto}
+.summary-doc .summary-header{padding-bottom:10px;border-bottom:1px solid #dfe5da;margin-bottom:12px}
+.summary-kicker{margin:0;font:9px var(--mono);letter-spacing:.14em;color:#7d8a76}
+.summary-header h3{margin:4px 0 8px;font:600 17px var(--serif);color:#26332b}
+.summary-meta{display:flex;flex-wrap:wrap;gap:4px 16px;margin:0;font-size:10px;color:#5d695d}
+.summary-meta div{display:flex;gap:5px}
+.summary-meta dt{color:#8a9488}
+.summary-meta dd{margin:0}
+.summary-section{margin:0 0 14px}
+.summary-section > h4{margin:0 0 7px;font:600 12px var(--serif);color:#2f3d31}
+.summary-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-bottom:7px}
+.summary-stat{padding:7px 8px;border:1px solid #e4e9de;border-radius:3px;background:#fff}
+.summary-stat span{display:block;font-size:9px;color:#8a9488}
+.summary-stat strong{display:block;margin-top:2px;font:600 11px var(--mono);color:#354137}
+.summary-copy{margin:0;font-size:10px;line-height:1.65;color:#5d695d}
+.summary-group{margin-top:7px}
+.summary-group h4{display:flex;align-items:baseline;gap:6px;margin:0 0 3px;font:600 11px var(--sans);color:#405543}
+.summary-group h4 small{font:9px var(--mono);color:#8a9488;font-weight:400}
+.summary-records{list-style:none;margin:0;padding:0}
+.summary-records li{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 8px;padding:5px 0;border-top:1px dashed #e3e8df;font-size:10px}
+.summary-when{min-width:96px;color:#6d7868;font-family:var(--mono)}
+.summary-records strong{font:600 11px var(--mono);color:#2f3d31}
+.summary-unit{font-size:9px;color:#8a9488}
+.summary-note{flex:1;min-width:110px;color:#7a8579;overflow-wrap:anywhere}
+.summary-flagged{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.summary-flagged li{padding:8px 9px;border:1px solid #efe6cf;border-radius:3px;background:#fdfaf1}
+.summary-flag-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:3px 8px}
+.summary-flag-head strong{font:600 12px var(--mono);color:#4a3d1c}
+.summary-flag-head span{font-size:10px;color:#7c6a3b}
+.summary-flag-head time{margin-left:auto;font:9px var(--mono);color:#8a8268}
+.summary-flagged p{margin:4px 0 0;font-size:10px;line-height:1.55;color:#5d5337;overflow-wrap:anywhere}
+.summary-questions{margin:0;padding-left:18px;font-size:10px;line-height:1.65;color:#3f4b40}
+.summary-questions li{margin-bottom:3px;overflow-wrap:anywhere}
+.summary-empty{margin:0;font-size:10px;color:#8a9488}
+.summary-disclaimer{margin:12px 0 0;padding-top:9px;border-top:1px solid #dfe5da;font-size:9px;line-height:1.6;color:#7a8579}
+.summary-tools{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.summary-tools .button{flex:1;min-width:130px}
+#print-summary{display:none}
+@media(max-width:720px){
+  .questions-panel{padding:15px 12px 12px}
+  .questions-panel .table-toolbar{flex-direction:row;justify-content:space-between;gap:10px}
+  .question-form{flex-direction:column;align-items:stretch}
+  .question-form .button{width:100%}
+  .summary-output{padding:13px 12px 10px;max-height:44vh}
+  .summary-stats{grid-template-columns:1fr}
+  .summary-when{min-width:0}
+  .summary-tools .button{flex-basis:100%}
+}
+@media print{
+  @page{size:A4;margin:16mm 15mm}
+  html,body{background:#fff}
+  body.printing-summary > *:not(#print-summary){display:none!important}
+  body.printing-summary #print-summary{display:block}
+  .print-summary{color:#111;font:10.5pt/1.6 "Songti SC","SimSun",serif}
+  .print-summary .summary-header{padding-bottom:9pt;border-bottom:1pt solid #222;margin-bottom:12pt}
+  .print-summary .summary-kicker{margin:0 0 4pt;font:9pt "SimHei","Microsoft YaHei",sans-serif;letter-spacing:2pt;color:#333}
+  .print-summary .summary-header h3{margin:0 0 7pt;font:700 18pt/1.3 "Songti SC","SimSun",serif;color:#000}
+  .print-summary .summary-meta{display:block;margin:0;font-size:9.5pt;color:#222}
+  .print-summary .summary-meta div{display:inline;margin-right:14pt}
+  .print-summary .summary-meta dt{display:inline;color:#555}
+  .print-summary .summary-meta dd{display:inline;margin:0 0 0 3pt}
+  .print-summary .summary-section{margin:0 0 11pt}
+  .print-summary .summary-section > h4{margin:0 0 5pt;font:700 11.5pt/1.4 "SimHei","Microsoft YaHei",sans-serif;color:#000}
+  .print-summary .summary-stats{display:flex;gap:10pt;margin-bottom:5pt}
+  .print-summary .summary-stat{border:.6pt solid #999;border-radius:2pt;padding:4pt 7pt;background:#fff;min-width:90pt}
+  .print-summary .summary-stat span{font-size:8.5pt;color:#444}
+  .print-summary .summary-stat strong{font-size:11pt;color:#000}
+  .print-summary .summary-copy,.print-summary .summary-empty,.print-summary .summary-questions,.print-summary .summary-records li{font-size:10pt;color:#111}
+  .print-summary .summary-group{margin-top:6pt;page-break-inside:avoid}
+  .print-summary .summary-group h4{font-size:10.5pt;color:#000;margin:0 0 2pt}
+  .print-summary .summary-group h4 small{color:#444}
+  .print-summary .summary-records li{border-top:.5pt dotted #999;padding:3pt 0}
+  .print-summary .summary-when,.print-summary .summary-unit,.print-summary .summary-note{color:#222}
+  .print-summary .summary-flagged{gap:5pt}
+  .print-summary .summary-flagged li{border:.6pt solid #aaa;background:#fff;padding:5pt 7pt;page-break-inside:avoid}
+  .print-summary .summary-flag-head strong,.print-summary .summary-flag-head span,.print-summary .summary-flag-head time,.print-summary .summary-flagged p{color:#111}
+  .print-summary .summary-disclaimer{margin-top:12pt;padding-top:6pt;border-top:.6pt solid #999;font-size:8.5pt;color:#333}
+}

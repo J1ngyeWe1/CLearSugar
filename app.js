@@ -1,41 +1,18 @@
 'use strict';
 
-/* ---------- 基础工具：日期、文本与转义 ---------- */
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+/* ---------- 共享纯函数（core.js）与页面工具 ---------- */
+const {
+  pad2, isoDay, isIsoDate, isTime, localDate, dateLabel, formatShortDate, formatLocalDateTime,
+  cleanLine, filterLastWeek, dailyAverages, formatTick, chartDomain,
+  buildSummary, formatSummaryText, toCsv
+} = window.ChengTangCore;
+
 const MEAL_TYPES = ['早餐', '午餐', '晚餐', '加餐'];
 const PORTIONS = ['少', '适中', '多'];
 const MAX_MEAL_ITEMS = 12;
+const MAX_QUESTIONS = 30;
 const VALID_VIEWS = ['overview', 'records', 'meals', 'family'];
 
-const pad2 = value => String(value).padStart(2, '0');
-const isoDay = (offset = 0) => {
-  const date = new Date();
-  date.setDate(date.getDate() - offset);
-  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
-};
-const isIsoDate = value => {
-  if (typeof value !== 'string' || !DATE_RE.test(value)) return false;
-  const [year, month, day] = value.split('-').map(Number);
-  const date = new Date(year, month - 1, day);
-  return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day;
-};
-const isTime = value => typeof value === 'string' && TIME_RE.test(value);
-const localDate = (dateStr, timeStr = '12:00') => {
-  if (!isIsoDate(dateStr)) return null;
-  const [year, month, day] = dateStr.split('-').map(Number);
-  const [hour, minute] = (isTime(timeStr) ? timeStr : '12:00').split(':').map(Number);
-  const date = new Date(year, month - 1, day, hour, minute);
-  return Number.isNaN(date.getTime()) ? null : date;
-};
-const dateLabel = (entry, withTime = true) => {
-  const dateStr = typeof entry === 'string' ? entry : entry?.date;
-  const timeStr = typeof entry === 'string' ? '' : entry?.time;
-  const date = localDate(dateStr, timeStr || '12:00');
-  if (!date) return '日期未知';
-  const day = `${date.getMonth() + 1}月${date.getDate()}日`;
-  return withTime && timeStr ? `${day} ${timeStr}` : day;
-};
 const toNumber = value => {
   if (typeof value === 'number') return Number.isFinite(value) ? value : NaN;
   if (typeof value === 'string' && value.trim() !== '') {
@@ -44,9 +21,6 @@ const toNumber = value => {
   }
   return NaN;
 };
-const cleanLine = (value, max = 100) => (
-  typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : ''
-);
 const cleanNote = (value, max = 300) => (
   typeof value === 'string' ? value.trim().slice(0, max) : ''
 );
@@ -63,6 +37,7 @@ const KEYS = {
   meals: 'chengTangMeals',
   members: 'chengTangFamilyMembers',
   reminders: 'chengTangFamilyReminders',
+  questions: 'chengTangQuestions',
   appointment: 'chengTangAppointment',
   session: 'chengTangDemoSession'
 };
@@ -71,7 +46,7 @@ const initialReadings = [
   { id: 'r1', date: isoDay(0), time: '08:12', value: 8.1, context: '早餐后', note: '精神状态正常', followUp: false },
   { id: 'r2', date: isoDay(1), time: '20:36', value: 7.4, context: '晚餐后', note: '饭后散步 20 分钟', followUp: false },
   { id: 'r3', date: isoDay(2), time: '07:48', value: 6.8, context: '空腹', note: '', followUp: false },
-  { id: 'r4', date: isoDay(3), time: '12:15', value: 9.1, context: '午餐后', note: '我想在复诊时讨论', followUp: true },
+  { id: 'r4', date: isoDay(3), time: '12:15', value: 9.1, context: '午餐后', note: '我想在复诊时讨论', followUp: true, followUpReason: '这周的午餐后读数想请医生一起看看' },
   { id: 'r5', date: isoDay(4), time: '08:04', value: 7.6, context: '早餐后', note: '', followUp: false },
   { id: 'r6', date: isoDay(5), time: '21:02', value: 8.4, context: '晚餐后', note: '睡前测量', followUp: false },
   { id: 'r7', date: isoDay(6), time: '07:55', value: 6.2, context: '空腹', note: '睡眠一般', followUp: false }
@@ -91,6 +66,10 @@ const initialReminders = [
   { id: 'reminder-2', title: '整理复诊时想讨论的问题', date: isoDay(-2), assignee: 'family-demo', done: false },
   { id: 'reminder-3', title: '回顾本周的记录', date: isoDay(), assignee: 'self', done: true }
 ];
+const initialQuestions = [
+  { id: 'q1', text: '这周的午餐后读数想请医生帮我一起看看' },
+  { id: 'q2', text: '下次复查前需要提前准备什么？' }
+];
 
 /* ---------- 本地数据清洗：坏条目或坏缓存不阻断启动 ---------- */
 function sanitizeReadings(raw) {
@@ -107,7 +86,8 @@ function sanitizeReadings(raw) {
       value,
       context,
       note: cleanNote(item.note, 300),
-      followUp: item.followUp === true
+      followUp: item.followUp === true,
+      followUpReason: item.followUp === true ? cleanLine(item.followUpReason, 160) : ''
     }];
   });
 }
@@ -176,6 +156,20 @@ function sanitizeReminders(raw, members) {
     }];
   });
 }
+function sanitizeQuestions(raw) {
+  const list = [];
+  const seen = new Set();
+  (Array.isArray(raw) ? raw : []).forEach(item => {
+    if (!item || typeof item !== 'object') return;
+    const text = cleanLine(item.text, 160);
+    if (!text) return;
+    const id = cleanLine(item.id, 80) || createId('q');
+    if (seen.has(id)) return;
+    seen.add(id);
+    list.push({ id, text });
+  });
+  return list.slice(0, MAX_QUESTIONS);
+}
 function loadCollection(key, fallback, sanitize) {
   let parsed;
   try {
@@ -195,11 +189,13 @@ let familyMembers = loadCollection(KEYS.members, DEFAULT_MEMBERS, sanitizeMember
 let readings = loadCollection(KEYS.readings, initialReadings, sanitizeReadings);
 let meals = loadCollection(KEYS.meals, initialMeals, sanitizeMeals);
 let familyReminders = loadCollection(KEYS.reminders, initialReminders, raw => sanitizeReminders(raw, familyMembers));
+let questions = loadCollection(KEYS.questions, initialQuestions, sanitizeQuestions);
 let mealFilter = 'all';
 let toastTimer;
 let renderedDate = isoDay();
 let appointment = readAppointment();
 let pendingMealPhoto = null;
+let pendingFlagId = null;
 let photoReadToken = 0;
 const photoCache = new Map();
 
@@ -217,6 +213,7 @@ const persist = () => {
     localStorage.setItem(KEYS.meals, JSON.stringify(meals));
     localStorage.setItem(KEYS.members, JSON.stringify(familyMembers));
     localStorage.setItem(KEYS.reminders, JSON.stringify(familyReminders));
+    localStorage.setItem(KEYS.questions, JSON.stringify(questions));
   } catch {
     toast('当前浏览器无法保存本地数据');
   }
@@ -360,32 +357,12 @@ async function loadMealPhotos() {
 
 /* ---------- 数据读取辅助 ---------- */
 const sortedReadings = () => [...readings].sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
-const lastWeek = () => readings.filter(item => item.date >= isoDay(6) && item.date <= isoDay());
+const lastWeek = () => filterLastWeek(readings, isoDay());
 
 /* ---------- 图表 ---------- */
-const formatTick = value => {
-  const rounded = Math.round(value * 10) / 10;
-  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
-};
-const chartDomain = values => {
-  if (!values.length) return { min: 3, max: 12 };
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  const padding = Math.max((max - min) * 0.15, 0.6);
-  let low = Math.max(0, min - padding);
-  let high = max + padding;
-  low = Math.floor(low * 10) / 10;
-  high = Math.ceil(high * 10) / 10;
-  if (high - low < 1.2) high = Math.round((low + 1.2) * 10) / 10;
-  return { min: low, max: high };
-};
 function renderChart(entries) {
   const days = Array.from({ length: 7 }, (_, i) => isoDay(6 - i));
-  const dailyValues = days.map(day => {
-    const group = entries.filter(item => item.date === day);
-    if (!group.length) return null;
-    return group.reduce((sum, item) => sum + item.value, 0) / group.length;
-  });
+  const dailyValues = dailyAverages(entries, days);
   const presentValues = dailyValues.filter(value => value !== null && Number.isFinite(value));
   const domain = chartDomain(presentValues);
   const w = 660;
@@ -559,22 +536,40 @@ function renderFamily() {
   }).join('') : '<p class="flagged-empty">还没有提醒，可以添加一条家庭协作事项。</p>';
   const flags = sortedReadings().filter(item => item.followUp);
   $('#flagged-count').textContent = flags.length;
-  $('#flagged-reading-list').innerHTML = flags.length ? flags.map(item => `
+  $('#flagged-reading-list').innerHTML = flags.length ? flags.map(item => {
+    const detail = item.followUpReason
+      ? `<p>讨论原因：${esc(item.followUpReason)}</p>${item.note ? `<p>备注：${esc(item.note)}</p>` : ''}`
+      : `<p>${esc(item.note || '你标记了这条记录，准备复诊时讨论。')}</p>`;
+    return `
     <div class="flagged-reading">
       <span class="flagged-mark">!</span>
       <span class="flagged-copy">
         <strong>${item.value.toFixed(1)} mmol/L · ${esc(item.context)}</strong>
         <small>${esc(dateLabel(item))}</small>
-        <p>${esc(item.note || '你标记了这条记录，准备复诊时讨论。')}</p>
+        ${detail}
       </span>
       <button class="text-button" type="button" data-navigate="records">查看 ↗</button>
     </div>
-  `).join('') : '<div class="flagged-empty">目前没有手动标记的记录。你可以在血糖记录中标记想带去讨论的读数。</div>';
+  `;
+  }).join('') : '<div class="flagged-empty">目前没有手动标记的记录。你可以在血糖记录中标记想带去讨论的读数。</div>';
   const recent = lastWeek();
   const values = recent.map(item => item.value).filter(Number.isFinite);
   const average = values.length ? (values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(1) : '—';
   $('#family-reading-count').textContent = values.length;
   $('#family-reading-average').textContent = values.length ? average : '—';
+}
+function renderQuestions() {
+  const list = $('#question-list');
+  if (!list) return;
+  const count = $('#question-count');
+  if (count) count.textContent = questions.length;
+  list.innerHTML = questions.length ? questions.map((item, index) => `
+    <li class="question-item">
+      <span class="question-index">${index + 1}</span>
+      <span class="question-text">${esc(item.text)}</span>
+      <button class="row-more" type="button" data-delete-question="${esc(item.id)}" aria-label="删除问题：${esc(item.text)}">×</button>
+    </li>
+  `).join('') : '<li class="question-empty">还没有问题，先添加一条吧。</li>';
 }
 
 /* ---------- 日期头部、问候语与复诊倒计时 ---------- */
@@ -679,54 +674,117 @@ function checkDateChange() {
   refresh();
 }
 
-/* ---------- 复诊摘要与下载 ---------- */
-function formatShortDate(dateStr) {
-  const date = localDate(dateStr);
-  return date ? `${date.getMonth() + 1}月${date.getDate()}日` : dateStr;
+/* ---------- 复诊摘要、打印与导出 ---------- */
+function currentTimeZone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || '本地时区';
+  } catch {
+    return '本地时区';
+  }
 }
-function summaryText() {
-  const recent = lastWeek().sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
-  const values = recent.map(item => item.value).filter(Number.isFinite);
-  const average = values.length ? (values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(1) : '';
-  const details = recent.length
-    ? recent.map(item => `- ${dateLabel(item)} | ${item.value.toFixed(1)} mmol/L | ${item.context}${item.note ? ` | ${item.note}` : ''}`).join('\n')
-    : '- 近 7 天暂无血糖记录';
-  const flagged = recent.filter(item => item.followUp);
-  const flaggedLines = flagged.length
-    ? flagged.map(item => `- ${dateLabel(item)} | ${item.value.toFixed(1)} mmol/L | ${item.context}${item.note ? ` | ${item.note}` : ''}`).join('\n')
-    : '- 暂无手动标记的记录';
-  return [
-    '复诊沟通摘要（近 7 天）',
-    `统计区间：${formatShortDate(isoDay(6))} 至 ${formatShortDate(isoDay())}`,
-    '',
-    `血糖记录：${recent.length} 条`,
-    values.length ? `记录均值：${average} mmol/L` : '记录均值：暂无记录',
-    '',
-    '测量明细',
-    details,
-    '',
-    '希望复诊时讨论的记录（由我手动标记）',
-    flaggedLines,
-    '',
-    '复诊时可参考的问题：',
-    '- 哪些测量时点适合我？',
-    '- 近期生活或用药变化是否需要纳入解读？',
-    '',
-    '说明：记录均值仅整理已录入数据，不代表个人治疗目标或诊断结论。'
-  ].join('\n');
+function currentSummary() {
+  return buildSummary({
+    readings,
+    questions: questions.map(item => item.text),
+    today: isoDay(),
+    generatedAt: formatLocalDateTime(new Date()),
+    timezone: currentTimeZone()
+  });
 }
-function download(text) {
-  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+function renderSummaryHtml(model) {
+  const hasData = model.stats.average !== null;
+  const statsHtml = `
+    <div class="summary-stat"><span>记录数</span><strong>${model.count} 条</strong></div>
+    <div class="summary-stat"><span>记录均值</span><strong>${hasData ? `${esc(model.stats.average)} mmol/L` : '暂无记录'}</strong></div>
+    <div class="summary-stat"><span>记录范围</span><strong>${hasData ? `${esc(model.stats.range)} mmol/L` : '暂无记录'}</strong></div>`;
+  const contextCopy = model.contexts.length
+    ? `均值与范围包含以下测量时点：${model.contexts.map(esc).join('、')}。`
+    : '暂无已录入的测量时点。';
+  const groupsHtml = model.groups.length ? model.groups.map(group => `
+    <div class="summary-group">
+      <h4>${esc(group.context)} <small>${group.items.length} 条</small></h4>
+      <ul class="summary-records">
+        ${group.items.map(item => `
+          <li>
+            <span class="summary-when">${esc(dateLabel(item))}</span>
+            <strong>${item.value.toFixed(1)}</strong>
+            <span class="summary-unit">mmol/L</span>
+            <span class="summary-note">${esc(item.note || '—')}</span>
+          </li>`).join('')}
+      </ul>
+    </div>`).join('') : '<p class="summary-empty">近 7 天暂无血糖记录。</p>';
+  const flaggedHtml = model.flagged.length ? `<ul class="summary-flagged">${model.flagged.map(item => `
+    <li>
+      <div class="summary-flag-head">
+        <strong>${item.value.toFixed(1)} mmol/L</strong>
+        <span>${esc(item.context)}</span>
+        <time>${esc(dateLabel(item))}</time>
+      </div>
+      ${item.followUpReason ? `<p>讨论原因：${esc(item.followUpReason)}</p>` : ''}
+      ${item.note ? `<p>备注：${esc(item.note)}</p>` : ''}
+      ${!item.followUpReason && !item.note ? '<p>由我手动标记，希望在复诊时讨论。</p>' : ''}
+    </li>`).join('')}</ul>` : '<p class="summary-empty">暂无手动标记的记录。</p>';
+  const questionsHtml = model.questions.length
+    ? `<ol class="summary-questions">${model.questions.map(item => `<li>${esc(item)}</li>`).join('')}</ol>`
+    : '<p class="summary-empty">尚未填写问题，可在「血糖与复诊」页的问题清单中添加。</p>';
+  return `
+    <div class="summary-doc">
+      <header class="summary-header">
+        <p class="summary-kicker">复诊沟通摘要</p>
+        <h3>近 7 天个人记录整理</h3>
+        <dl class="summary-meta">
+          <div><dt>统计区间</dt><dd>${esc(formatShortDate(model.range.from))} 至 ${esc(formatShortDate(model.range.to))}</dd></div>
+          <div><dt>时区</dt><dd>${esc(model.timezone)}</dd></div>
+          <div><dt>生成时间</dt><dd>${esc(model.generatedAt)}</dd></div>
+        </dl>
+      </header>
+      <section class="summary-section">
+        <h4>一、统计口径</h4>
+        <div class="summary-stats">${statsHtml}</div>
+        <p class="summary-copy">仅汇总统计区间内已手动录入的血糖记录。${esc(contextCopy)}以下数据仅用于回顾与复诊沟通，不作为治疗目标或诊断判断。</p>
+      </section>
+      <section class="summary-section">
+        <h4>二、按测量时点分组的记录</h4>
+        ${groupsHtml}
+      </section>
+      <section class="summary-section">
+        <h4>三、希望复诊时讨论的记录（由我手动标记）</h4>
+        ${flaggedHtml}
+      </section>
+      <section class="summary-section">
+        <h4>四、我想在复诊时问的问题</h4>
+        ${questionsHtml}
+      </section>
+      <p class="summary-disclaimer">说明：本摘要仅整理本人记录，不构成诊断、治疗建议或用药调整依据；请与医护人员共同解读。</p>
+    </div>`;
+}
+function printSummary() {
+  const host = $('#print-summary');
+  if (!host) {
+    toast('当前浏览器无法打印摘要');
+    return;
+  }
+  host.innerHTML = renderSummaryHtml(currentSummary());
+  document.body.classList.add('printing-summary');
+  window.print();
+}
+function exportSummaryCsv() {
+  const csv = toCsv(currentSummary().readings);
+  download(`复诊记录-${isoDay()}.csv`, `\uFEFF${csv}`, 'text/csv;charset=utf-8', '血糖记录 CSV 已导出');
+}
+function download(filename, text, mime = 'text/plain;charset=utf-8', doneMessage = '摘要已下载') {
+  const blob = new Blob([text], { type: mime });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `复诊沟通摘要-${isoDay()}.txt`;
+  link.download = filename;
   document.body.appendChild(link);
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-  toast('摘要已下载');
+  toast(doneMessage);
 }
+window.addEventListener('afterprint', () => document.body.classList.remove('printing-summary'));
 
 /* ---------- 弹窗表单 ---------- */
 const itemRowMarkup = () => `
@@ -758,7 +816,7 @@ function collectMealItems(form) {
     };
   }).filter(item => item.name);
 }
-function openDialog(mode) {
+function openDialog(mode, payload = {}) {
   const dialog = $('#app-dialog');
   const fields = $('#dialog-fields');
   const submit = $('#dialog-submit');
@@ -766,7 +824,9 @@ function openDialog(mode) {
   form.dataset.mode = mode;
   submit.dataset.download = 'false';
   pendingMealPhoto = null;
+  pendingFlagId = null;
   photoReadToken += 1;
+  dialog.classList.toggle('summary-mode', mode === 'summary');
   if (mode === 'reading') {
     $('#dialog-eyebrow').textContent = '个人健康空间 / 血糖';
     $('#dialog-title').textContent = '记录血糖';
@@ -812,12 +872,33 @@ function openDialog(mode) {
       </div>
       <p class="form-hint">餐食记录帮助回忆生活背景，不用于推断因果或生成饮食处方。</p>`;
     addItemRow(false);
+  } else if (mode === 'flag') {
+    const item = readings.find(entry => entry.id === payload.id);
+    if (!item) {
+      toast('这条记录已不存在');
+      return;
+    }
+    pendingFlagId = item.id;
+    $('#dialog-eyebrow').textContent = '个人健康空间 / 复诊准备';
+    $('#dialog-title').textContent = item.followUp ? '修改复诊讨论标记' : '标记为复诊讨论';
+    submit.textContent = '保存标记';
+    fields.innerHTML = `
+      <div class="flag-summary"><strong>${item.value.toFixed(1)} mmol/L</strong><span>${esc(item.context)} · ${esc(dateLabel(item))}</span></div>
+      <div class="form-field"><label for="f-followup-reason">想和医生讨论什么？（可选）</label><textarea id="f-followup-reason" name="reason" maxlength="160" placeholder="例如：这周的午餐后读数想请医生帮我看看">${esc(item.followUpReason || '')}</textarea></div>
+      <p class="form-hint">只有你手动标记的记录和填写的问题会进入复诊摘要，系统不会自动判断异常。</p>
+      ${item.followUp ? '<button class="text-button appointment-clear" type="button" data-action="clear-followup">取消标记</button>' : ''}`;
   } else if (mode === 'summary') {
     $('#dialog-eyebrow').textContent = '个人健康空间 / 复诊准备';
     $('#dialog-title').textContent = '复诊摘要';
-    submit.textContent = '下载摘要';
+    submit.textContent = '下载文本摘要';
     submit.dataset.download = 'true';
-    fields.innerHTML = `<p class="form-hint">以下内容由已录入数据整理，供你与医护人员沟通；不是诊断或治疗建议。</p><div class="summary-output" id="summary-output">${esc(summaryText())}</div>`;
+    fields.innerHTML = `
+      <p class="form-hint">以下内容由已录入数据整理，供你与医护人员沟通；不是诊断或治疗建议。</p>
+      <div class="summary-output" id="summary-output">${renderSummaryHtml(currentSummary())}</div>
+      <div class="summary-tools">
+        <button class="button button-outline" type="button" data-action="print-summary">打印 / 存为 PDF</button>
+        <button class="button button-outline" type="button" data-action="export-csv">导出 CSV</button>
+      </div>`;
   } else if (mode === 'member') {
     $('#dialog-eyebrow').textContent = '家庭协作 / 成员';
     $('#dialog-title').textContent = '添加协作成员';
@@ -848,6 +929,7 @@ function openDialog(mode) {
 }
 function closeDialog() {
   pendingMealPhoto = null;
+  pendingFlagId = null;
   photoReadToken += 1;
   $('#app-dialog').close();
   $('#dialog-submit').dataset.download = 'false';
@@ -893,6 +975,7 @@ function refresh() {
   safeRender('最近动态', renderRecent);
   safeRender('餐食', renderMeals);
   safeRender('家庭协作', renderFamily);
+  safeRender('问题清单', renderQuestions);
 }
 
 /* ---------- 初始化与事件 ---------- */
@@ -949,6 +1032,27 @@ $('#dialog-fields').addEventListener('click', event => {
     toast(cleared ? '已清除复诊时间' : '已清除复诊时间，但当前浏览器无法保存设置');
     return;
   }
+  if (event.target.closest('[data-action="print-summary"]')) {
+    printSummary();
+    return;
+  }
+  if (event.target.closest('[data-action="export-csv"]')) {
+    exportSummaryCsv();
+    return;
+  }
+  if (event.target.closest('[data-action="clear-followup"]')) {
+    const id = pendingFlagId;
+    const item = readings.find(entry => entry.id === id);
+    if (item) {
+      item.followUp = false;
+      item.followUpReason = '';
+    }
+    closeDialog();
+    refresh();
+    restoreFollowupFocus(id);
+    toast('已取消复诊讨论标记');
+    return;
+  }
   if (event.target.closest('[data-action="add-item-row"]')) {
     addItemRow(true);
     return;
@@ -993,7 +1097,7 @@ $('#dialog-form').addEventListener('submit', async event => {
   const submit = $('#dialog-submit');
   const mode = form.dataset.mode;
   if (submit.dataset.download === 'true') {
-    download($('#summary-output').textContent);
+    download(`复诊沟通摘要-${isoDay()}.txt`, formatSummaryText(currentSummary()));
     closeDialog();
     return;
   }
@@ -1014,6 +1118,22 @@ $('#dialog-form').addEventListener('submit', async event => {
     if (input) input.setCustomValidity('');
     return value;
   };
+  if (mode === 'flag') {
+    const item = readings.find(entry => entry.id === pendingFlagId);
+    if (!item) {
+      closeDialog();
+      toast('这条记录已不存在');
+      return;
+    }
+    const id = item.id;
+    item.followUp = true;
+    item.followUpReason = cleanLine(data.reason, 160);
+    closeDialog();
+    refresh();
+    restoreFollowupFocus(id);
+    toast('已标记为复诊讨论');
+    return;
+  }
   if (mode === 'reading') {
     const value = toNumber(data.value);
     if (!Number.isFinite(value) || value < 0 || value > 80 || !isIsoDate(data.date) || !isTime(data.time) || !data.context) {
@@ -1027,7 +1147,8 @@ $('#dialog-form').addEventListener('submit', async event => {
       value,
       context: cleanLine(data.context, 20),
       note: cleanNote(data.note, 300),
-      followUp: false
+      followUp: false,
+      followUpReason: ''
     });
     closeDialog();
     refresh();
@@ -1146,18 +1267,53 @@ $('#dialog-form').addEventListener('submit', async event => {
   }
 });
 
+$('#question-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const input = $('#question-input');
+  const text = cleanLine(input.value, 160);
+  if (!text) {
+    input.setCustomValidity('请先写下想问的问题');
+    input.reportValidity();
+    input.focus();
+    return;
+  }
+  input.setCustomValidity('');
+  if (questions.length >= MAX_QUESTIONS) {
+    toast(`问题最多保存 ${MAX_QUESTIONS} 条`);
+    return;
+  }
+  questions.push({ id: createId('q'), text });
+  input.value = '';
+  refresh();
+  input.focus();
+  toast('问题已添加');
+});
+$('#question-input').addEventListener('input', event => event.target.setCustomValidity(''));
+$('#question-list').addEventListener('click', event => {
+  const button = event.target.closest('[data-delete-question]');
+  if (!button) return;
+  const item = questions.find(entry => entry.id === button.dataset.deleteQuestion);
+  if (!item) return;
+  if (!window.confirm(`确定删除问题“${item.text}”吗？`)) return;
+  questions = questions.filter(entry => entry.id !== item.id);
+  refresh();
+  const input = $('#question-input');
+  if (input) input.focus();
+  toast('问题已删除');
+});
+
 $('#reading-search').addEventListener('input', renderReadings);
+
+function restoreFollowupFocus(id) {
+  if (!id) return;
+  const target = [...document.querySelectorAll('[data-followup]')].find(button => button.dataset.followup === id);
+  if (target) target.focus();
+}
 
 $('#reading-table-body').addEventListener('click', event => {
   const flag = event.target.closest('[data-followup]');
   if (flag) {
-    const item = readings.find(entry => entry.id === flag.dataset.followup);
-    if (!item) return;
-    item.followUp = !item.followUp;
-    refresh();
-    const restored = [...document.querySelectorAll('[data-followup]')].find(button => button.dataset.followup === item.id);
-    if (restored) restored.focus();
-    toast(item.followUp ? '已加入复诊讨论提醒' : '已取消复诊讨论提醒');
+    openDialog('flag', { id: flag.dataset.followup });
     return;
   }
   const button = event.target.closest('[data-delete-reading]');
@@ -1252,6 +1408,7 @@ $('#app-dialog').addEventListener('click', event => {
 });
 $('#app-dialog').addEventListener('close', () => {
   pendingMealPhoto = null;
+  pendingFlagId = null;
   $('#dialog-submit').dataset.download = 'false';
 });
 $('#photo-dialog').addEventListener('click', event => {
