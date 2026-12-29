@@ -7,7 +7,6 @@ const MEAL_TYPES = ['早餐', '午餐', '晚餐', '加餐'];
 const PORTIONS = ['少', '适中', '多'];
 const MAX_MEAL_ITEMS = 12;
 const VALID_VIEWS = ['overview', 'records', 'meals', 'family'];
-const APPOINTMENT = { month: 1, day: 8, time: '09:30' };
 
 const pad2 = value => String(value).padStart(2, '0');
 const isoDay = (offset = 0) => {
@@ -64,6 +63,7 @@ const KEYS = {
   meals: 'chengTangMeals',
   members: 'chengTangFamilyMembers',
   reminders: 'chengTangFamilyReminders',
+  appointment: 'chengTangAppointment',
   session: 'chengTangDemoSession'
 };
 
@@ -198,6 +198,7 @@ let familyReminders = loadCollection(KEYS.reminders, initialReminders, raw => sa
 let mealFilter = 'all';
 let toastTimer;
 let renderedDate = isoDay();
+let appointment = readAppointment();
 let pendingMealPhoto = null;
 let photoReadToken = 0;
 const photoCache = new Map();
@@ -576,13 +577,89 @@ function renderFamily() {
   $('#family-reading-average').textContent = values.length ? average : '—';
 }
 
-/* ---------- 日期头部、问候语与复诊日期 ---------- */
-function nextAppointmentDate() {
-  const current = new Date();
-  const todayStart = new Date(current.getFullYear(), current.getMonth(), current.getDate());
-  let date = new Date(current.getFullYear(), APPOINTMENT.month - 1, APPOINTMENT.day, 12);
-  if (date < todayStart) date = new Date(current.getFullYear() + 1, APPOINTMENT.month - 1, APPOINTMENT.day, 12);
-  return date;
+/* ---------- 日期头部、问候语与复诊倒计时 ---------- */
+const dayNumber = dateStr => {
+  const [year, month, day] = dateStr.split('-').map(Number);
+  return Math.floor(Date.UTC(year, month - 1, day) / 86400000);
+};
+function readAppointment() {
+  let saved;
+  try {
+    saved = localStorage.getItem(KEYS.appointment);
+  } catch {
+    return null;
+  }
+  if (!saved) return null;
+  try {
+    const parsed = JSON.parse(saved);
+    if (parsed && isIsoDate(parsed.date) && isTime(parsed.time)) {
+      return { date: parsed.date, time: parsed.time };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+function persistAppointment() {
+  try {
+    if (appointment) localStorage.setItem(KEYS.appointment, JSON.stringify(appointment));
+    else localStorage.removeItem(KEYS.appointment);
+    return true;
+  } catch {
+    toast('当前浏览器无法保存复诊时间');
+    return false;
+  }
+}
+function appointmentCountdown(entry) {
+  if (!entry) {
+    return { text: '填写后显示倒计时', state: 'unset', label: '尚未填写复诊时间' };
+  }
+  const dayDiff = dayNumber(entry.date) - dayNumber(isoDay());
+  if (dayDiff > 1) return { text: `还有 ${dayDiff} 天`, state: 'future', label: `还有 ${dayDiff} 天` };
+  if (dayDiff === 1) return { text: '还有 1 天 · 明天', state: 'future', label: '还有 1 天' };
+  if (dayDiff === 0) {
+    const target = localDate(entry.date, entry.time);
+    const remaining = target ? target.getTime() - Date.now() : 0;
+    if (remaining > 0) {
+      const hours = Math.ceil(remaining / 3600000);
+      return {
+        text: hours >= 1 ? `就是今天 · 约 ${hours} 小时后` : '就是今天 · 不到 1 小时',
+        state: 'today',
+        label: '就是今天'
+      };
+    }
+    return { text: '就是今天 · 预约时间已过', state: 'today', label: '就是今天，预约时间已过' };
+  }
+  const passed = Math.abs(dayDiff);
+  return { text: `已过去 ${passed} 天 · 可修改复诊时间`, state: 'past', label: `复诊时间已过去 ${passed} 天` };
+}
+function renderAppointment() {
+  const info = appointmentCountdown(appointment);
+  const panel = $('.next-panel');
+  const countdownEl = $('#appointment-countdown');
+  if (panel) panel.classList.toggle('appointment-unset', !appointment);
+  if (appointment) {
+    const date = localDate(appointment.date, appointment.time);
+    $('#appointment-day').textContent = pad2(date.getDate());
+    $('#appointment-month').textContent = `${date.getMonth() + 1}月`;
+    $('#appointment-weekday').textContent = `周${'日一二三四五六'[date.getDay()]} · ${appointment.time}`;
+    $('#appointment-metric').textContent = `${date.getMonth() + 1} 月 ${date.getDate()} 日`;
+  } else {
+    $('#appointment-day').textContent = '--';
+    $('#appointment-month').textContent = '待定';
+    $('#appointment-weekday').textContent = '尚未填写复诊时间';
+    $('#appointment-metric').textContent = '未设置';
+  }
+  if (countdownEl) {
+    countdownEl.textContent = info.text;
+    countdownEl.dataset.state = info.state;
+  }
+  const metricCountdown = $('#appointment-metric-countdown');
+  if (metricCountdown) metricCountdown.textContent = info.text;
+  const editOverview = $('#appointment-edit-overview');
+  if (editOverview) editOverview.textContent = appointment ? '修改' : '填写复诊时间';
+  const editMetric = $('#appointment-edit-metric');
+  if (editMetric) editMetric.textContent = appointment ? '修改复诊时间' : '填写复诊时间';
 }
 function renderDateHeader() {
   const current = new Date();
@@ -593,11 +670,7 @@ function renderDateHeader() {
   const hour = current.getHours();
   const greeting = hour < 5 ? '夜深了' : hour < 11 ? '早上好' : hour < 13 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
   $('#greeting').textContent = greeting;
-  const appointment = nextAppointmentDate();
-  $('#appointment-day').textContent = pad2(appointment.getDate());
-  $('#appointment-month').textContent = `${appointment.getMonth() + 1}月`;
-  $('#appointment-weekday').textContent = `周${'日一二三四五六'[appointment.getDay()]} · ${APPOINTMENT.time}`;
-  $('#appointment-metric').textContent = `${appointment.getMonth() + 1} 月 ${appointment.getDate()} 日`;
+  renderAppointment();
 }
 function checkDateChange() {
   if (renderedDate === isoDay()) return;
@@ -756,6 +829,18 @@ function openDialog(mode) {
     submit.textContent = '保存提醒';
     const options = familyMembers.map(member => `<option value="${esc(member.id)}">${esc(member.name)}</option>`).join('');
     fields.innerHTML = `<div class="form-field"><label for="f-reminder-title">提醒内容 *</label><input id="f-reminder-title" name="title" required maxlength="60" placeholder="例如：整理复诊时想讨论的问题"></div><div class="form-grid"><div class="form-field"><label for="f-reminder-date">日期 *</label><input id="f-reminder-date" name="date" type="date" value="${isoDay()}" required></div><div class="form-field"><label for="f-reminder-assignee">协作成员</label><select id="f-reminder-assignee" name="assignee">${options}</select></div></div><p class="form-hint">可用于安排测量记录、复诊准备等日常事项；不包含用药剂量建议。</p>`;
+  } else if (mode === 'appointment') {
+    $('#dialog-eyebrow').textContent = '个人健康空间 / 复诊准备';
+    $('#dialog-title').textContent = appointment ? '修改复诊时间' : '填写复诊时间';
+    submit.textContent = '保存复诊时间';
+    const minDate = appointment && appointment.date < isoDay() ? appointment.date : isoDay();
+    fields.innerHTML = `
+      <div class="form-grid">
+        <div class="form-field"><label for="f-appointment-date">下次复诊日期 *</label><input id="f-appointment-date" name="date" type="date" value="${appointment ? appointment.date : ''}" min="${minDate}" required></div>
+        <div class="form-field"><label for="f-appointment-time">复诊时间 *</label><input id="f-appointment-time" name="time" type="time" value="${appointment ? appointment.time : '09:30'}" required></div>
+      </div>
+      <p class="form-hint">复诊日期和时间只保存在当前浏览器，用于在总览和血糖与复诊页显示倒计时；不会发送系统通知，也不会同步给家庭成员。</p>
+      ${appointment ? '<button class="text-button appointment-clear" type="button" data-action="clear-appointment">清除复诊时间</button>' : ''}`;
   }
   dialog.showModal();
   const firstField = fields.querySelector('input:not([type="hidden"]), select, textarea');
@@ -819,6 +904,7 @@ $$('[data-action="add-meal"]').forEach(button => button.addEventListener('click'
 $$('[data-action="make-summary"]').forEach(button => button.addEventListener('click', () => openDialog('summary')));
 $$('[data-action="add-member"]').forEach(button => button.addEventListener('click', () => openDialog('member')));
 $$('[data-action="add-reminder"]').forEach(button => button.addEventListener('click', () => openDialog('reminder')));
+$$('[data-action="edit-appointment"]').forEach(button => button.addEventListener('click', () => openDialog('appointment')));
 $$('[data-action="close-dialog"]').forEach(button => button.addEventListener('click', closeDialog));
 
 $('#dialog-fields').addEventListener('input', event => {
@@ -855,6 +941,14 @@ $('#dialog-fields').addEventListener('change', async event => {
 });
 
 $('#dialog-fields').addEventListener('click', event => {
+  if (event.target.closest('[data-action="clear-appointment"]')) {
+    appointment = null;
+    const cleared = persistAppointment();
+    closeDialog();
+    renderAppointment();
+    toast(cleared ? '已清除复诊时间' : '已清除复诊时间，但当前浏览器无法保存设置');
+    return;
+  }
   if (event.target.closest('[data-action="add-item-row"]')) {
     addItemRow(true);
     return;
@@ -1037,6 +1131,18 @@ $('#dialog-form').addEventListener('submit', async event => {
     closeDialog();
     refresh();
     toast('家庭提醒已保存');
+    return;
+  }
+  if (mode === 'appointment') {
+    if (!isIsoDate(data.date) || !isTime(data.time)) {
+      toast('请选择有效的复诊日期和时间');
+      return;
+    }
+    appointment = { date: data.date, time: data.time };
+    const saved = persistAppointment();
+    closeDialog();
+    renderAppointment();
+    toast(saved ? '复诊时间已保存' : '复诊时间已更新，但当前浏览器无法长期保存');
   }
 });
 
@@ -1198,9 +1304,15 @@ $('#logout-button').addEventListener('click', () => {
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) checkDateChange();
+  if (!document.hidden) {
+    renderAppointment();
+    checkDateChange();
+  }
 });
-setInterval(checkDateChange, 60 * 1000);
+setInterval(() => {
+  renderAppointment();
+  checkDateChange();
+}, 60 * 1000);
 
 syncMealFilter();
 refresh();
