@@ -5,7 +5,9 @@ const {
   pad2, isoDay, isIsoDate, isTime, localDate, dateLabel, formatShortDate, formatLocalDateTime,
   cleanLine, filterLastWeek, dailyAverages, formatTick, chartDomain,
   CONTEXT_ORDER, lastWeekRange, listContexts, filterReadings, moveItem,
-  buildSummary, formatSummaryText, toCsv
+  buildSummary, formatSummaryText, toCsv,
+  SCOPES, MEMBER_STATUS_LABELS, effectiveMemberStatus, hasPermission, canAccessView,
+  visibleReadings, visibleMeals, remindersForMember, createMemberInvitation
 } = window.ChengTangCore;
 
 const MEAL_TYPES = ['早餐', '午餐', '晚餐', '加餐'];
@@ -60,8 +62,9 @@ const initialMeals = [
 ];
 const DEFAULT_MEMBERS = [
   { id: 'self', name: '我（林女士）', relation: '本人' },
-  { id: 'family-demo', name: '家人', relation: '协作成员' }
+  { id: 'family-demo', name: '家人', relation: '协作成员', scope: 'reminder', status: 'active', invitedAt: '', inviteExpiresAt: '', respondedAt: '', revokedAt: '' }
 ];
+const MEMBER_RELATIONS = ['协作成员', '家人', '伴侣', '子女', '其他照护者'];
 const initialReminders = [
   { id: 'reminder-1', title: '补录今天的血糖记录', date: isoDay(), assignee: 'self', done: false },
   { id: 'reminder-2', title: '整理复诊时想讨论的问题', date: isoDay(-2), assignee: 'family-demo', done: false },
@@ -88,7 +91,10 @@ function sanitizeReadings(raw) {
       context,
       note: cleanNote(item.note, 300),
       followUp: item.followUp === true,
-      followUpReason: item.followUp === true ? cleanLine(item.followUpReason, 160) : ''
+      followUpReason: item.followUp === true ? cleanLine(item.followUpReason, 160) : '',
+      source: item.source === 'proxy' ? 'proxy' : 'manual',
+      recordedBy: item.source === 'proxy' ? cleanLine(item.recordedBy, 80) : '',
+      recordedByName: item.source === 'proxy' ? cleanLine(item.recordedByName, 24) : ''
     }];
   });
 }
@@ -122,6 +128,11 @@ function sanitizeMealItems(raw) {
     return [{ name, portion: PORTIONS.includes(item.portion) ? item.portion : '适中' }];
   });
 }
+function cleanTimestamp(value) {
+  if (typeof value !== 'string' || !value) return '';
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? new Date(time).toISOString() : '';
+}
 function sanitizeMembers(raw) {
   const list = [];
   const seen = new Set();
@@ -132,14 +143,33 @@ function sanitizeMembers(raw) {
     const id = cleanLine(item.id, 80) || createId('member');
     if (seen.has(id)) return;
     seen.add(id);
-    list.push({ id, name, relation: cleanLine(item.relation, 20) || '家人' });
+    const relation = cleanLine(item.relation, 20) || (id === 'self' ? '本人' : '家人');
+    if (id === 'self') {
+      list.push({ id, name, relation });
+      return;
+    }
+    // 旧数据没有授权字段时，按“协作中 + 仅提醒协作”的最小授权兼容
+    const status = ['invited', 'active', 'revoked', 'rejected', 'expired'].includes(item.status) ? item.status : 'active';
+    const scope = SCOPES.some(entry => entry.key === item.scope) ? item.scope : 'reminder';
+    const invitedAt = cleanTimestamp(item.invitedAt);
+    const inviteExpiresAt = cleanTimestamp(item.inviteExpiresAt);
+    const respondedAt = cleanTimestamp(item.respondedAt);
+    const revokedAt = cleanTimestamp(item.revokedAt);
+    const effectiveStatus = status === 'invited' && inviteExpiresAt && Date.now() > Date.parse(inviteExpiresAt)
+      ? 'expired'
+      : status;
+    list.push({ id, name, relation, scope, status: effectiveStatus, invitedAt, inviteExpiresAt, respondedAt, revokedAt });
   });
   if (!list.length) return DEFAULT_MEMBERS.map(member => ({ ...member }));
   if (!list.some(member => member.id === 'self')) list.unshift({ ...DEFAULT_MEMBERS[0] });
   return list;
 }
 function sanitizeReminders(raw, members) {
-  const memberIds = new Set((members || []).map(member => member.id));
+  const activeIds = new Set(
+    (members || [])
+      .filter(member => member && member.id !== 'self' && effectiveMemberStatus(member) === 'active')
+      .map(member => member.id)
+  );
   const seen = new Set();
   return (Array.isArray(raw) ? raw : []).flatMap(item => {
     if (!item || typeof item !== 'object') return [];
@@ -152,7 +182,7 @@ function sanitizeReminders(raw, members) {
       id,
       title,
       date: item.date,
-      assignee: memberIds.has(item.assignee) ? item.assignee : 'self',
+      assignee: item.assignee === 'self' || activeIds.has(item.assignee) ? item.assignee : 'self',
       done: item.done === true
     }];
   });
@@ -198,6 +228,7 @@ let appointment = readAppointment();
 let pendingMealPhoto = null;
 let pendingFlagId = null;
 let photoReadToken = 0;
+let viewAsMemberId = null;
 const photoCache = new Map();
 
 const toast = message => {
@@ -219,6 +250,85 @@ const persist = () => {
     toast('当前浏览器无法保存本地数据');
   }
 };
+
+/* ---------- 家属视角模拟与授权校验（仅前端演示，不构成真实权限控制） ---------- */
+const scopeInfoOf = scope => SCOPES.find(item => item.key === scope) || SCOPES[0];
+const scopeLabelOf = scope => scopeInfoOf(scope).label;
+
+function activePreviewMember() {
+  if (!viewAsMemberId) return null;
+  const member = familyMembers.find(item => item.id === viewAsMemberId && item.id !== 'self');
+  return member && effectiveMemberStatus(member) === 'active' ? member : null;
+}
+function ensurePatient() {
+  if (!viewAsMemberId) return true;
+  toast('该操作仅限患者本人（当前为家属视角预览）');
+  return false;
+}
+function ensureProxy() {
+  if (!viewAsMemberId) return true;
+  const member = activePreviewMember();
+  if (member && hasPermission(member, 'proxyRecord')) return true;
+  toast('当前家属视角未获授权代录血糖');
+  return false;
+}
+function resetReadingFilters() {
+  const search = $('#reading-search');
+  const contextSelect = $('#reading-filter-context');
+  const rangeSelect = $('#reading-filter-range');
+  if (search) search.value = '';
+  if (contextSelect) contextSelect.value = 'all';
+  if (rangeSelect) rangeSelect.value = 'all';
+}
+function scopedReadings() {
+  if (!viewAsMemberId) return readings;
+  const member = activePreviewMember();
+  return member ? visibleReadings(readings, member, isoDay()) : [];
+}
+function scopedMeals() {
+  if (!viewAsMemberId) return meals;
+  const member = activePreviewMember();
+  return member ? visibleMeals(meals, member, isoDay()) : [];
+}
+function canViewRecordsNow() {
+  if (!viewAsMemberId) return true;
+  const member = activePreviewMember();
+  return Boolean(member && hasPermission(member, 'viewRecords'));
+}
+function ensurePreviewValidity() {
+  if (!viewAsMemberId) return;
+  const member = familyMembers.find(item => item.id === viewAsMemberId && item.id !== 'self');
+  if (member && effectiveMemberStatus(member) === 'active') return;
+  viewAsMemberId = null;
+  resetReadingFilters();
+  toast('该成员的授权已失效，已退出家属视角');
+}
+function enterPreview(memberId) {
+  if (!ensurePatient()) return;
+  const member = familyMembers.find(item => item.id === memberId && item.id !== 'self');
+  if (!member) {
+    toast('未找到该成员');
+    return;
+  }
+  if (effectiveMemberStatus(member) !== 'active') {
+    toast('只有“协作中”的成员可以进入家属视角预览');
+    return;
+  }
+  viewAsMemberId = member.id;
+  resetReadingFilters();
+  refresh();
+  switchView('family');
+  toast(`正在以 ${member.name} 的家属视角预览（仅本机模拟）`);
+}
+function exitPreview() {
+  if (!viewAsMemberId) return;
+  const member = familyMembers.find(item => item.id === viewAsMemberId);
+  viewAsMemberId = null;
+  resetReadingFilters();
+  refresh();
+  switchView('family');
+  toast(`已退出 ${member ? member.name : '家属'} 的家属视角预览`);
+}
 
 /* ---------- 餐食照片：只保存在本机 IndexedDB，不上传 ---------- */
 const PHOTO_DB = 'chengTangMedia';
@@ -361,7 +471,7 @@ const sortedReadings = () => [...readings].sort((a, b) => `${b.date} ${b.time}`.
 const lastWeek = () => filterLastWeek(readings, isoDay());
 
 /* ---------- 图表 ---------- */
-function renderChart(entries) {
+function renderChart(entries, options = {}) {
   const days = Array.from({ length: 7 }, (_, i) => isoDay(6 - i));
   const dailyValues = dailyAverages(entries, days);
   const presentValues = dailyValues.filter(value => value !== null && Number.isFinite(value));
@@ -399,7 +509,8 @@ function renderChart(entries) {
   const ariaDetail = labels.map((label, i) => (
     dailyValues[i] === null ? `${label}无记录` : `${label} ${dailyValues[i].toFixed(1)} mmol/L`
   )).join('，');
-  ['#glucose-chart', '#family-glucose-chart'].forEach(selector => {
+  const selectors = options.includeFamily === false ? ['#glucose-chart'] : ['#glucose-chart', '#family-glucose-chart'];
+  selectors.forEach(selector => {
     const svg = $(selector);
     if (!svg) return;
     const bounds = svg.getBoundingClientRect();
@@ -440,7 +551,22 @@ function statsScopeText(entries, options = {}) {
   return `${parts.join(' · ')}。`;
 }
 function renderMetrics() {
-  const entries = lastWeek();
+  if (!canViewRecordsNow()) {
+    ['reading-count', 'average-value', 'range-value', 'prep-count', 'meal-count', 'records-count-metric', 'records-average-metric', 'records-range-metric'].forEach(id => {
+      const el = $(`#${id}`);
+      if (el) el.textContent = '—';
+    });
+    ['overview-stat-scope', 'records-stat-scope'].forEach(id => {
+      const el = $(`#${id}`);
+      if (el) el.textContent = '当前家属视角未获授权查看统计口径。';
+    });
+    ['#glucose-chart', '#family-glucose-chart'].forEach(selector => {
+      const svg = $(selector);
+      if (svg) svg.innerHTML = '';
+    });
+    return;
+  }
+  const entries = filterLastWeek(scopedReadings(), isoDay());
   const validEntries = entries.filter(item => item && Number.isFinite(item.value));
   const values = validEntries.map(item => item.value);
   const average = values.length ? (values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(1) : '—';
@@ -457,14 +583,14 @@ function renderMetrics() {
   if (overviewScope) overviewScope.textContent = scope;
   const recordsScope = $('#records-stat-scope');
   if (recordsScope) recordsScope.textContent = scope;
-  $('#meal-count').textContent = meals.length;
-  renderChart(entries);
+  $('#meal-count').textContent = scopedMeals().length;
+  renderChart(entries, { includeFamily: !viewAsMemberId });
 }
 function renderReadingFilterOptions() {
   const select = $('#reading-filter-context');
   if (!select) return;
   const previous = select.value || 'all';
-  const extra = listContexts(readings).filter(context => !CONTEXT_ORDER.includes(context));
+  const extra = listContexts(scopedReadings()).filter(context => !CONTEXT_ORDER.includes(context));
   const options = [...CONTEXT_ORDER, ...extra];
   const signature = options.join('|');
   if (select.dataset.options !== signature) {
@@ -472,38 +598,69 @@ function renderReadingFilterOptions() {
     select.dataset.options = signature;
   }
   select.value = previous === 'all' || options.includes(previous) ? previous : 'all';
+  const rangeSelect = $('#reading-filter-range');
+  const allOption = rangeSelect ? rangeSelect.querySelector('option[value="all"]') : null;
+  if (allOption) allOption.textContent = viewAsMemberId ? '近 30 天内全部' : '全部时间';
 }
 function renderReadings() {
+  const tbody = $('#reading-table-body');
+  if (!canViewRecordsNow()) {
+    if (tbody) tbody.innerHTML = '<tr><td colspan="5" class="empty-row">当前家属视角未获授权查看记录</td></tr>';
+    const count = $('#reading-table-count');
+    if (count) count.textContent = '未授权查看';
+    const reset = $('#reading-filter-reset');
+    if (reset) reset.hidden = true;
+    return;
+  }
   const query = $('#reading-search')?.value || '';
   const context = $('#reading-filter-context')?.value || 'all';
   const range = $('#reading-filter-range')?.value || 'all';
-  const all = sortedReadings();
+  const all = [...scopedReadings()].sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
   const items = filterReadings(all, { query, context, range, today: isoDay() });
-  $('#reading-table-body').innerHTML = items.length ? items.map(item => `
+  const patient = !viewAsMemberId;
+  $('#reading-table-body').innerHTML = items.length ? items.map(item => {
+    const sourceTag = item.source === 'proxy'
+      ? `<small class="record-source">由 ${esc(item.recordedByName || '家属')} 代录</small>`
+      : '';
+    const actions = patient
+      ? `<button class="followup-toggle" type="button" data-followup="${esc(item.id)}" aria-pressed="${Boolean(item.followUp)}">${item.followUp ? '已标记讨论' : '标记讨论'}</button>
+        <button class="row-more" type="button" data-delete-reading="${esc(item.id)}" aria-label="删除 ${esc(dateLabel(item))} ${item.value.toFixed(1)} mmol/L 的记录">×</button>`
+      : '<span class="row-readonly">只读</span>';
+    return `
     <tr>
       <td>${esc(dateLabel(item))}</td>
       <td><span class="value-cell">${item.value.toFixed(1)}</span></td>
       <td><span class="context-tag">${esc(item.context)}</span></td>
-      <td>${esc(item.note || '—')}</td>
-      <td>
-        <button class="followup-toggle" type="button" data-followup="${esc(item.id)}" aria-pressed="${Boolean(item.followUp)}">${item.followUp ? '已标记讨论' : '标记讨论'}</button>
-        <button class="row-more" type="button" data-delete-reading="${esc(item.id)}" aria-label="删除 ${esc(dateLabel(item))} ${item.value.toFixed(1)} mmol/L 的记录">×</button>
-      </td>
+      <td>${esc(item.note || '—')}${sourceTag}</td>
+      <td>${actions}</td>
     </tr>
-  `).join('') : `<tr><td colspan="5" class="empty-row">${all.length ? '没有找到匹配的记录' : '还没有血糖记录'}</td></tr>`;
+  `;
+  }).join('') : `<tr><td colspan="5" class="empty-row">${all.length ? '没有找到匹配的记录' : '还没有血糖记录'}</td></tr>`;
   const active = Boolean(query.trim()) || context !== 'all' || range !== 'all';
-  $('#reading-table-count').textContent = active ? `筛选显示 ${items.length} 条 / 共 ${all.length} 条` : `共 ${all.length} 条记录`;
+  const scopeNote = viewAsMemberId ? '（仅显示近 30 天内）' : '';
+  $('#reading-table-count').textContent = active
+    ? `筛选显示 ${items.length} 条 / 共 ${all.length} 条${scopeNote}`
+    : `共 ${all.length} 条记录${scopeNote}`;
   const reset = $('#reading-filter-reset');
   if (reset) reset.hidden = !active;
 }
 function renderRecent() {
-  const latest = sortedReadings()[0];
+  if (!canViewRecordsNow()) {
+    $('#latest-reading-time').textContent = '未授权';
+    $('#latest-reading-value').textContent = '—';
+    $('#latest-reading-note').textContent = '当前家属视角未获授权查看血糖记录。';
+    $('#latest-meal-name').textContent = '未授权';
+    $('#latest-meal-meta').textContent = '当前家属视角未获授权查看餐食记录。';
+    return;
+  }
+  const latest = [...scopedReadings()].sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`))[0];
   $('#latest-reading-time').textContent = latest ? `${dateLabel(latest, false)} · ${latest.time}` : '暂无记录';
   $('#latest-reading-value').innerHTML = latest ? `${latest.value.toFixed(1)} <small>mmol/L</small>` : '—';
+  const sourceNote = latest && latest.source === 'proxy' ? ` · 由 ${latest.recordedByName || '家属'} 代录` : '';
   $('#latest-reading-note').textContent = latest
-    ? `${latest.context}${latest.note ? ` · ${latest.note}` : ''}`
+    ? `${latest.context}${latest.note ? ` · ${latest.note}` : ''}${sourceNote}`
     : '添加血糖记录后，这里会显示最近一次记录。';
-  const meal = [...meals].sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`))[0];
+  const meal = [...scopedMeals()].sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`))[0];
   $('#latest-meal-name').textContent = meal ? meal.name : '暂无餐食记录';
   $('#latest-meal-meta').textContent = meal
     ? `${meal.type} · ${meal.glucose !== null ? `餐后记录 ${meal.glucose.toFixed(1)} mmol/L` : '餐后记录待补充'}`
@@ -520,16 +677,22 @@ function mealItemsMarkup(item) {
   return `<p class="meal-foods-text">${esc(item.foods || '未填写餐食内容')}</p>`;
 }
 function renderMeals() {
-  const ordered = [...meals].sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
+  const list = $('#meal-list');
+  if (!canViewRecordsNow()) {
+    if (list) list.innerHTML = '';
+    return;
+  }
+  const patient = !viewAsMemberId;
+  const ordered = [...scopedMeals()].sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`));
   const items = mealFilter === 'all' ? ordered : ordered.filter(item => item.type === mealFilter);
-  $('#meal-list').innerHTML = items.length ? items.map(item => {
+  list.innerHTML = items.length ? items.map(item => {
     const photo = item.photo ? photoCache.get(item.id) : '';
     return `
     <article class="meal-card">
       <div class="meal-card-header">
         <span class="meal-type-mark">${esc(item.type.slice(0, 1))}</span>
         <div><strong>${esc(item.name)}</strong><small>${esc(dateLabel(item))} · ${esc(item.type)}</small></div>
-        <button class="row-more" type="button" data-delete-meal="${esc(item.id)}" aria-label="删除 ${esc(dateLabel(item))} 的${esc(item.type)}记录">×</button>
+        ${patient ? `<button class="row-more" type="button" data-delete-meal="${esc(item.id)}" aria-label="删除 ${esc(dateLabel(item))} 的${esc(item.type)}记录">×</button>` : '<span class="row-readonly">只读</span>'}
       </div>
       ${photo ? `<button class="meal-photo-button" type="button" data-view-photo="${esc(item.id)}" aria-label="查看 ${esc(dateLabel(item))} ${esc(item.name)} 的餐食照片"><img src="${esc(photo)}" alt="" loading="lazy"></button>` : ''}
       <div class="meal-card-body">
@@ -544,16 +707,157 @@ function renderMeals() {
   `;
   }).join('') : '<article class="panel empty-row">这个分类还没有记录</article>';
 }
+function formatMemberTime(value) {
+  const time = Date.parse(value || '');
+  if (!Number.isFinite(time)) return '';
+  const date = new Date(time);
+  return `${date.getMonth() + 1}月${date.getDate()}日 ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
+function memberCardMarkup(member) {
+  if (member.id === 'self') {
+    return `
+    <div class="family-member is-self">
+      <div class="member-head">
+        <span class="family-member-avatar">${esc(member.name.slice(0, 1))}</span>
+        <div class="family-member-copy"><strong>${esc(member.name)}</strong><small>${esc(member.relation)} · 可管理全部记录与授权</small></div>
+        <span class="member-badge badge-self">本人</span>
+      </div>
+    </div>`;
+  }
+  const status = effectiveMemberStatus(member);
+  const info = scopeInfoOf(member.scope);
+  const label = MEMBER_STATUS_LABELS[status] || '协作中';
+  let statusNote = '';
+  if (status === 'invited') statusNote = `邀请有效至 ${formatMemberTime(member.inviteExpiresAt)}（72 小时内有效）`;
+  else if (status === 'active') statusNote = member.respondedAt ? `已接受邀请 · ${formatMemberTime(member.respondedAt)}` : '正在协作，可随时调整或撤回授权';
+  else if (status === 'expired') statusNote = '邀请已过期，需重新邀请';
+  else if (status === 'rejected') statusNote = '对方已拒绝邀请';
+  else if (status === 'revoked') statusNote = `授权已撤回${member.revokedAt ? ` · ${formatMemberTime(member.revokedAt)}` : ''}，立即生效`;
+  let actions = '';
+  if (status === 'active') {
+    actions = `
+      <button class="member-action primary" type="button" data-preview-member="${esc(member.id)}">以家属视角查看</button>
+      <button class="member-action" type="button" data-edit-member="${esc(member.id)}">调整授权</button>
+      <button class="member-action danger" type="button" data-revoke-member="${esc(member.id)}">撤回授权</button>`;
+  } else if (status === 'invited') {
+    actions = `
+      <button class="member-action primary" type="button" data-accept-member="${esc(member.id)}">模拟接受</button>
+      <button class="member-action" type="button" data-reject-member="${esc(member.id)}">模拟拒绝</button>
+      <button class="member-action danger" type="button" data-revoke-invite="${esc(member.id)}">撤回邀请</button>`;
+  } else {
+    actions = `
+      <button class="member-action" type="button" data-reinvite-member="${esc(member.id)}">重新邀请</button>
+      <button class="member-action danger" type="button" data-delete-member="${esc(member.id)}" aria-label="删除成员记录：${esc(member.name)}">删除记录</button>`;
+  }
+  return `
+    <div class="family-member status-${status}">
+      <div class="member-head">
+        <span class="family-member-avatar">${esc(member.name.slice(0, 1))}</span>
+        <div class="family-member-copy"><strong>${esc(member.name)}</strong><small>${esc(member.relation)}</small></div>
+        <span class="member-badge status-${status}">${esc(label)}</span>
+      </div>
+      <p class="member-scope"><span>授权范围</span>${esc(info.label)}</p>
+      <p class="member-scope-detail">${esc(info.summary)}</p>
+      <p class="member-status-note">${esc(statusNote)}</p>
+      <div class="member-actions">${actions}</div>
+    </div>`;
+}
+function renderFamilyPreview(member) {
+  const host = $('#family-preview-view');
+  if (!host) return;
+  if (!member) {
+    host.innerHTML = '<article class="panel locked-preview-panel"><p class="lock-preview-copy">当前家属视角已失效，请退出预览。</p></article>';
+    return;
+  }
+  const info = scopeInfoOf(member.scope);
+  const own = remindersForMember(familyReminders, member.id);
+  const pending = own.filter(item => !item.done).length;
+  const canRecords = hasPermission(member, 'viewRecords');
+  const canProxy = hasPermission(member, 'proxyRecord');
+  const permRow = (label, allowed, text) => `<li><span>${esc(label)}</span><span class="permission-state ${allowed ? 'allowed' : 'denied'}">${esc(text)}</span></li>`;
+  host.innerHTML = `
+    <div class="family-grid">
+      <div class="family-column">
+        <article class="panel family-preview-card">
+          <p class="eyebrow">家属视角 · 本机模拟</p>
+          <h2>${esc(member.name)} 的协作范围</h2>
+          <p class="preview-family-name">你正在以 <strong>${esc(member.name)}</strong>（${esc(member.relation)}）的视角查看。该视角仅用于演示授权边界，不是真实登录。</p>
+          <span class="preview-scope-badge">当前授权：${esc(info.label)}</span>
+          <ul class="permission-list">
+            ${permRow('查看并完成分配给我的提醒', true, '已授权')}
+            ${permRow('查看近 30 天血糖与餐食记录', canRecords, canRecords ? '只读' : '未授权')}
+            ${permRow('代录血糖', canProxy, canProxy ? '已授权' : '未授权')}
+            ${permRow('修改 / 删除已存记录', false, '不允许')}
+            ${permRow('管理成员与授权', false, '仅患者本人')}
+          </ul>
+          <p class="family-footnote">患者可随时撤回授权；撤回后该成员立即无法查看任何数据。</p>
+        </article>
+        <article class="panel reminders-panel">
+          <div class="family-panel-heading"><div><p class="eyebrow">分配给我的</p><h2>我的提醒</h2></div><span class="flag-count" title="待完成提醒">${pending}</span></div>
+          <div class="family-reminder-list" id="family-own-reminders">${own.length ? own.map(item => {
+            const inputId = `own-reminder-${item.id}`;
+            return `
+              <div class="family-reminder ${item.done ? 'reminder-done' : ''}">
+                <input class="reminder-check" id="${esc(inputId)}" type="checkbox" data-toggle-reminder="${esc(item.id)}" ${item.done ? 'checked' : ''}>
+                <label class="reminder-copy" for="${esc(inputId)}"><strong>${esc(item.title)}</strong><small>${item.done ? '已完成' : '待完成'}</small></label>
+                <time class="reminder-due">${esc(dateLabel(item.date, false))}</time>
+              </div>`;
+          }).join('') : '<p class="flagged-empty">目前没有分配给你的提醒。</p>'}</div>
+          <p class="family-footnote">只显示分配给你的提醒；你可以勾选完成，但不能新建、删除或查看患者的其他提醒。</p>
+        </article>
+      </div>
+      <div class="family-column">
+        <article class="panel locked-preview-panel">
+          <div class="family-panel-heading"><div><p class="eyebrow">血糖与复诊</p><h2>患者记录与趋势</h2></div><span class="lock-pill">${canRecords ? '只读授权' : '未授权'}</span></div>
+          <p class="lock-preview-copy">${canRecords
+            ? '患者已授权你在「今日总览」「血糖与复诊」「餐食观察」中只读查看近 30 天记录。复诊问题清单、手动标记、复诊摘要与授权管理不向家属开放。'
+            : '患者未授权你查看血糖、餐食、趋势与复诊标记。你可以尝试打开相关页面，会看到明确的未授权提示；本原型不会发送真实申请。'}</p>
+          <div class="lock-preview-actions">
+            <button class="button button-outline" type="button" data-navigate="overview">打开今日总览</button>
+            <button class="button button-outline" type="button" data-navigate="records">打开血糖与复诊</button>
+            <button class="button button-outline" type="button" data-navigate="meals">打开餐食观察</button>
+          </div>
+        </article>
+        <article class="panel locked-preview-panel">
+          <div class="family-panel-heading"><div><p class="eyebrow">协作边界</p><h2>家属不能做什么</h2></div></div>
+          <ul class="preview-boundary-list">
+            <li>不能邀请新成员、调整或恢复授权。</li>
+            <li>不能修改或删除患者已保存的记录。</li>
+            <li>不能查看未获授权的页面与数据。</li>
+            <li>授权被撤回后，当前视角立即失效。</li>
+          </ul>
+        </article>
+      </div>
+    </div>`;
+}
 function renderFamily() {
-  $('#family-members').innerHTML = familyMembers.map(member => `
-    <div class="family-member">
-      <span class="family-member-avatar">${esc(member.name.slice(0, 1))}</span>
-      <span class="family-member-copy"><strong>${esc(member.name)}</strong><small>${esc(member.relation)}</small></span>
-      ${member.id === 'self' ? '' : `<button class="row-more member-remove" type="button" data-delete-member="${esc(member.id)}" aria-label="移除协作成员：${esc(member.name)}">×</button>`}
-    </div>
-  `).join('');
+  const navCount = $('#family-nav-count');
+  if (viewAsMemberId) {
+    const member = activePreviewMember();
+    renderFamilyPreview(member);
+    ['family-members', 'family-reminder-list', 'flagged-reading-list'].forEach(id => {
+      const el = $(`#${id}`);
+      if (el) el.innerHTML = '';
+    });
+    const famChart = $('#family-glucose-chart');
+    if (famChart) famChart.innerHTML = '';
+    ['family-reading-count', 'family-reading-average'].forEach(id => {
+      const el = $(`#${id}`);
+      if (el) el.textContent = '—';
+    });
+    const familyScope = $('#family-stat-scope');
+    if (familyScope) familyScope.textContent = '';
+    const pending = member ? remindersForMember(familyReminders, member.id).filter(item => !item.done).length : 0;
+    if (navCount) navCount.textContent = pending;
+    const flagCount = $('#flagged-count');
+    if (flagCount) flagCount.textContent = '—';
+    return;
+  }
+  const previewHost = $('#family-preview-view');
+  if (previewHost) previewHost.innerHTML = '';
+  $('#family-members').innerHTML = familyMembers.map(memberCardMarkup).join('');
   const pending = familyReminders.filter(item => !item.done).length;
-  $('#family-nav-count').textContent = pending;
+  if (navCount) navCount.textContent = pending;
   $('#family-reminder-list').innerHTML = familyReminders.length ? familyReminders.map(item => {
     const member = familyMembers.find(person => person.id === item.assignee);
     const inputId = `reminder-${item.id}`;
@@ -598,6 +902,12 @@ function renderFamily() {
 function renderQuestions() {
   const list = $('#question-list');
   if (!list) return;
+  if (viewAsMemberId) {
+    list.innerHTML = '';
+    const count = $('#question-count');
+    if (count) count.textContent = '—';
+    return;
+  }
   const count = $('#question-count');
   if (count) count.textContent = questions.length;
   list.innerHTML = questions.length ? questions.map((item, index) => `
@@ -612,6 +922,17 @@ function renderQuestions() {
   `).join('') : '<li class="question-empty">还没有问题，先添加一条吧。</li>';
 }
 function renderPrepReview() {
+  if (viewAsMemberId) {
+    const flagCount = $('#overview-flag-count');
+    if (flagCount) flagCount.textContent = '—';
+    const questionCount = $('#overview-question-count');
+    if (questionCount) questionCount.textContent = '—';
+    const flagList = $('#overview-flagged-list');
+    if (flagList) flagList.innerHTML = '';
+    const questionList = $('#overview-question-list');
+    if (questionList) questionList.innerHTML = '';
+    return;
+  }
   const flags = sortedReadings().filter(item => item.followUp);
   const flagCount = $('#overview-flag-count');
   if (flagCount) flagCount.textContent = flags.length;
@@ -700,6 +1021,13 @@ function appointmentCountdown(entry) {
   return { text: `已过去 ${passed} 天 · 可修改复诊时间`, state: 'past', label: `复诊时间已过去 ${passed} 天` };
 }
 function renderAppointment() {
+  if (viewAsMemberId) {
+    ['appointment-day', 'appointment-month', 'appointment-weekday', 'appointment-countdown', 'appointment-metric', 'appointment-metric-countdown'].forEach(id => {
+      const el = $(`#${id}`);
+      if (el) el.textContent = '—';
+    });
+    return;
+  }
   const info = appointmentCountdown(appointment);
   const panel = $('.next-panel');
   const countdownEl = $('#appointment-countdown');
@@ -887,21 +1215,40 @@ function collectMealItems(form) {
     };
   }).filter(item => item.name);
 }
+function scopeFieldMarkup(selected) {
+  const current = SCOPES.some(item => item.key === selected) ? selected : 'reminder';
+  return `<fieldset class="scope-fieldset">
+    <legend>授权范围（默认最小授权）</legend>
+    ${SCOPES.map(item => `
+      <label class="scope-option">
+        <input type="radio" name="scope" value="${item.key}" ${item.key === current ? 'checked' : ''}>
+        <span><strong>${esc(item.label)}</strong><small>${esc(item.summary)}</small></span>
+      </label>`).join('')}
+  </fieldset>`;
+}
 function openDialog(mode, payload = {}) {
   const dialog = $('#app-dialog');
   const fields = $('#dialog-fields');
   const submit = $('#dialog-submit');
   const form = $('#dialog-form');
+  const patientOnlyModes = ['meal', 'flag', 'summary', 'member', 'member-edit', 'reminder', 'appointment'];
+  if (mode === 'reading') {
+    if (!ensureProxy()) return;
+  } else if (patientOnlyModes.includes(mode) && !ensurePatient()) {
+    return;
+  }
   form.dataset.mode = mode;
+  form.dataset.memberId = '';
   submit.dataset.download = 'false';
   pendingMealPhoto = null;
   pendingFlagId = null;
   photoReadToken += 1;
   dialog.classList.toggle('summary-mode', mode === 'summary');
   if (mode === 'reading') {
-    $('#dialog-eyebrow').textContent = '个人健康空间 / 血糖';
-    $('#dialog-title').textContent = '记录血糖';
-    submit.textContent = '保存记录';
+    const proxyMember = viewAsMemberId ? activePreviewMember() : null;
+    $('#dialog-eyebrow').textContent = proxyMember ? '家属代录 / 血糖' : '个人健康空间 / 血糖';
+    $('#dialog-title').textContent = proxyMember ? '代录血糖' : '记录血糖';
+    submit.textContent = proxyMember ? '保存代录' : '保存记录';
     fields.innerHTML = `
       <div class="form-grid">
         <div class="form-field"><label for="f-value">血糖值 (mmol/L) *</label><input id="f-value" name="value" type="number" min="0" max="80" step="0.1" required placeholder="例如 7.2"></div>
@@ -910,7 +1257,9 @@ function openDialog(mode, payload = {}) {
         <div class="form-field"><label for="f-time">时间 *</label><input id="f-time" name="time" type="time" value="${new Date().toTimeString().slice(0, 5)}" required></div>
       </div>
       <div class="form-field"><label for="f-note">备注</label><textarea id="f-note" name="note" maxlength="300" placeholder="例如餐食、活动、身体感受"></textarea></div>
-      <p class="form-hint">记录用于个人回顾与复诊沟通，不会自动判断是否异常。</p>`;
+      <p class="form-hint">${proxyMember
+        ? `你正在以“${esc(proxyMember.name)}”的身份代录，保存后会标注“由 ${esc(proxyMember.name)} 代录”。请确认数值由患者本人测量并提供；代录后不能修改或删除。`
+        : '记录用于个人回顾与复诊沟通，不会自动判断是否异常。'}</p>`;
   } else if (mode === 'meal') {
     $('#dialog-eyebrow').textContent = '个人健康空间 / 餐食观察';
     $('#dialog-title').textContent = '记录一餐';
@@ -971,16 +1320,45 @@ function openDialog(mode, payload = {}) {
         <button class="button button-outline" type="button" data-action="export-csv">导出 CSV</button>
       </div>`;
   } else if (mode === 'member') {
-    $('#dialog-eyebrow').textContent = '家庭协作 / 成员';
-    $('#dialog-title').textContent = '添加协作成员';
-    submit.textContent = '添加成员';
-    fields.innerHTML = '<div class="form-field"><label for="f-member-name">家人称呼 *</label><input id="f-member-name" name="name" required maxlength="24" placeholder="例如：女儿"></div><div class="form-field"><label for="f-member-relation">关系</label><select id="f-member-relation" name="relation"><option>家人</option><option>伴侣</option><option>子女</option><option>其他照护者</option></select></div><p class="form-hint">此操作只在当前浏览器添加协作显示，不会向对方发送邀请。</p>';
+    const isReinvite = Boolean(payload.name);
+    const preferredRelation = payload.relation || '家人';
+    const relationOptions = MEMBER_RELATIONS.includes(payload.relation) || !payload.relation
+      ? MEMBER_RELATIONS
+      : [payload.relation, ...MEMBER_RELATIONS];
+    $('#dialog-eyebrow').textContent = '家庭协作 / 授权';
+    $('#dialog-title').textContent = isReinvite ? '重新邀请协作成员' : '添加协作成员';
+    submit.textContent = isReinvite ? '创建新邀请' : '创建邀请';
+    fields.innerHTML = `
+      <div class="form-field"><label for="f-member-name">家人称呼 *</label><input id="f-member-name" name="name" required maxlength="24" placeholder="例如：女儿" value="${esc(payload.name || '')}"></div>
+      <div class="form-field"><label for="f-member-relation">关系</label><select id="f-member-relation" name="relation">${relationOptions.map(option => `<option${option === preferredRelation ? ' selected' : ''}>${esc(option)}</option>`).join('')}</select></div>
+      ${scopeFieldMarkup('reminder')}
+      <p class="form-hint">保存后生成一条“待接受”邀请，有效 72 小时；邀请、接受与撤回只在当前浏览器模拟，不会发送真实链接或共享数据。${isReinvite ? '重新邀请会新建一条记录，原记录保留为已撤回。' : ''}</p>`;
+  } else if (mode === 'member-edit') {
+    const member = familyMembers.find(item => item.id === payload.id && item.id !== 'self');
+    if (!member) {
+      toast('该成员记录不存在');
+      return;
+    }
+    form.dataset.memberId = member.id;
+    $('#dialog-eyebrow').textContent = '家庭协作 / 授权';
+    $('#dialog-title').textContent = '调整授权范围';
+    submit.textContent = '保存授权';
+    fields.innerHTML = `
+      <div class="member-edit-summary"><span class="family-member-avatar">${esc(member.name.slice(0, 1))}</span><div><strong>${esc(member.name)}</strong><small>${esc(member.relation)} · 当前授权：${esc(scopeLabelOf(member.scope))}</small></div></div>
+      ${scopeFieldMarkup(member.scope)}
+      <p class="form-hint">保存后立即按新的范围生效；如需完全终止协作，请回到成员列表选择“撤回授权”。家属不能管理授权或修改已存记录。</p>`;
   } else if (mode === 'reminder') {
     $('#dialog-eyebrow').textContent = '家庭协作 / 提醒';
     $('#dialog-title').textContent = '新建家庭提醒';
     submit.textContent = '保存提醒';
-    const options = familyMembers.map(member => `<option value="${esc(member.id)}">${esc(member.name)}</option>`).join('');
-    fields.innerHTML = `<div class="form-field"><label for="f-reminder-title">提醒内容 *</label><input id="f-reminder-title" name="title" required maxlength="60" placeholder="例如：整理复诊时想讨论的问题"></div><div class="form-grid"><div class="form-field"><label for="f-reminder-date">日期 *</label><input id="f-reminder-date" name="date" type="date" value="${isoDay()}" required></div><div class="form-field"><label for="f-reminder-assignee">协作成员</label><select id="f-reminder-assignee" name="assignee">${options}</select></div></div><p class="form-hint">可用于安排测量记录、复诊准备等日常事项；不包含用药剂量建议。</p>`;
+    const selfMember = familyMembers.find(member => member.id === 'self');
+    const assigneeOptions = [
+      `<option value="self">${esc(selfMember ? selfMember.name : '我（本人）')}</option>`,
+      ...familyMembers
+        .filter(member => member.id !== 'self' && effectiveMemberStatus(member) === 'active')
+        .map(member => `<option value="${esc(member.id)}">${esc(member.name)}</option>`)
+    ].join('');
+    fields.innerHTML = `<div class="form-field"><label for="f-reminder-title">提醒内容 *</label><input id="f-reminder-title" name="title" required maxlength="60" placeholder="例如：整理复诊时想讨论的问题"></div><div class="form-grid"><div class="form-field"><label for="f-reminder-date">日期 *</label><input id="f-reminder-date" name="date" type="date" value="${isoDay()}" required></div><div class="form-field"><label for="f-reminder-assignee">协作成员</label><select id="f-reminder-assignee" name="assignee">${assigneeOptions}</select></div></div><p class="form-hint">仅可分配给本人或“协作中”的成员；可用于安排测量记录、复诊准备等日常事项，不包含用药剂量建议。</p>`;
   } else if (mode === 'appointment') {
     $('#dialog-eyebrow').textContent = '个人健康空间 / 复诊准备';
     $('#dialog-title').textContent = appointment ? '修改复诊时间' : '填写复诊时间';
@@ -1007,7 +1385,94 @@ function closeDialog() {
 }
 
 /* ---------- 视图与刷新 ---------- */
+function lockViewMarkup(view, member) {
+  const viewLabel = { overview: '今日总览', records: '血糖与复诊', meals: '餐食观察' }[view] || '这个页面';
+  const info = member ? scopeInfoOf(member.scope) : SCOPES[0];
+  const who = member
+    ? `${esc(member.name)}（${esc(info.label)}）`
+    : '当前家属';
+  return `
+    <div class="view-lock-card panel">
+      <span class="view-lock-icon" aria-hidden="true">⌑</span>
+      <p class="eyebrow">未获授权</p>
+      <h2>「${esc(viewLabel)}」未向当前家属开放</h2>
+      <p>${who} 未获授权查看血糖、餐食记录与趋势，因此这里不显示患者本人的任何数据。</p>
+      <p>如确实需要查看，请由患者本人在「家庭协作与提醒」中调整授权范围；本原型不会发送真实申请，家属也不能自行提升权限。</p>
+      <div class="view-lock-actions">
+        <button class="button button-dark" type="button" data-navigate="family">返回家庭协作</button>
+        <button class="button button-outline" type="button" data-action="exit-preview">退出家属预览</button>
+      </div>
+      <p class="lock-note">本页为本地模拟的权限反馈，不是真实登录或服务端鉴权。</p>
+    </div>`;
+}
+function applyViewMode() {
+  const shell = $('#app-shell');
+  if (!shell) return;
+  const preview = Boolean(viewAsMemberId);
+  const member = activePreviewMember();
+  const proxy = Boolean(member && hasPermission(member, 'proxyRecord'));
+  shell.classList.toggle('preview-mode', preview);
+  shell.classList.toggle('preview-proxy', proxy);
+
+  const banner = $('#preview-banner');
+  if (banner) {
+    banner.hidden = !preview;
+    const text = $('#preview-banner-text');
+    if (text) {
+      text.textContent = preview
+        ? (member
+          ? `正在以 ${member.name}（${scopeInfoOf(member.scope).label}）的身份预览，仅用于演示授权边界，不是真实登录。`
+          : '当前家属视角已失效。')
+        : '';
+    }
+  }
+
+  ['overview', 'records', 'meals'].forEach(view => {
+    const panel = $(`#view-${view}`);
+    if (!panel) return;
+    const allowed = !preview || Boolean(member && canAccessView(member, view));
+    panel.classList.toggle('view-locked', !allowed);
+    const lock = $(`#lock-${view}`);
+    if (lock) {
+      lock.hidden = allowed;
+      lock.innerHTML = allowed ? '' : lockViewMarkup(view, member);
+    }
+  });
+
+  const patientFamily = $('#family-patient-view');
+  const previewFamily = $('#family-preview-view');
+  if (patientFamily) patientFamily.hidden = preview;
+  if (previewFamily) previewFamily.hidden = !preview;
+
+  const label = $('.clinic-view-label');
+  if (label) {
+    label.innerHTML = preview
+      ? `<i></i>家属视角 · ${esc(member ? member.name : '已失效')}（模拟）`
+      : '<i></i>患者视图 · 本机保存';
+  }
+  const profileRole = $('.profile-button small');
+  if (profileRole) profileRole.textContent = preview ? '家属视角预览' : '患者视图';
+
+  $$('[data-action="add-reading"]').forEach(button => {
+    const patientLabel = button.dataset.labelPatient || button.textContent.replace('＋', '').trim();
+    button.dataset.labelPatient = patientLabel;
+    button.innerHTML = `<span class="plus">＋</span>${proxy ? '代录血糖' : esc(patientLabel)}`;
+  });
+}
+function renderCharts() {
+  if (!canViewRecordsNow()) {
+    ['#glucose-chart', '#family-glucose-chart'].forEach(selector => {
+      const svg = $(selector);
+      if (svg) svg.innerHTML = '';
+    });
+    return;
+  }
+  const entries = filterLastWeek(scopedReadings(), isoDay());
+  renderChart(entries, { includeFamily: !viewAsMemberId });
+}
 function switchView(view) {
+  ensurePreviewValidity();
+  applyViewMode();
   $$('.view-panel').forEach(panel => panel.classList.toggle('active', panel.id === `view-${view}`));
   $$('.nav-item').forEach(button => {
     const active = button.dataset.view === view;
@@ -1018,7 +1483,7 @@ function switchView(view) {
   const button = $(`.nav-item[data-view="${view}"]`);
   $('#topbar-title').textContent = view === 'family' ? '家庭协作与提醒' : button ? button.textContent.trim() : '今日总览';
   if (location.hash !== `#${view}`) history.replaceState(null, '', `#${view}`);
-  renderChart(lastWeek());
+  renderCharts();
 }
 function syncMealFilter() {
   $$('.segment').forEach(button => {
@@ -1040,7 +1505,9 @@ const safeRender = (label, render) => {
   }
 };
 function refresh() {
+  ensurePreviewValidity();
   persist();
+  applyViewMode();
   safeRender('指标', renderMetrics);
   safeRender('记录筛选选项', renderReadingFilterOptions);
   safeRender('记录表', renderReadings);
@@ -1049,12 +1516,20 @@ function refresh() {
   safeRender('家庭协作', renderFamily);
   safeRender('问题清单', renderQuestions);
   safeRender('复诊清单', renderPrepReview);
+  safeRender('复诊倒计时', renderAppointment);
 }
 
 /* ---------- 初始化与事件 ---------- */
 renderDateHeader();
 $$('.nav-item').forEach(button => button.addEventListener('click', () => switchView(button.dataset.view)));
-$$('[data-navigate]').forEach(button => button.addEventListener('click', () => switchView(button.dataset.navigate)));
+document.addEventListener('click', event => {
+  const navigate = event.target.closest('[data-navigate]');
+  if (navigate) {
+    switchView(navigate.dataset.navigate);
+    return;
+  }
+  if (event.target.closest('[data-action="exit-preview"]')) exitPreview();
+});
 $$('[data-action="add-reading"]').forEach(button => button.addEventListener('click', () => openDialog('reading')));
 $$('[data-action="add-meal"]').forEach(button => button.addEventListener('click', () => openDialog('meal')));
 $$('[data-action="make-summary"]').forEach(button => button.addEventListener('click', () => openDialog('summary')));
@@ -1170,6 +1645,7 @@ $('#dialog-form').addEventListener('submit', async event => {
   const submit = $('#dialog-submit');
   const mode = form.dataset.mode;
   if (submit.dataset.download === 'true') {
+    if (!ensurePatient()) return;
     download(`复诊沟通摘要-${isoDay()}.txt`, formatSummaryText(currentSummary()));
     closeDialog();
     return;
@@ -1192,6 +1668,10 @@ $('#dialog-form').addEventListener('submit', async event => {
     return value;
   };
   if (mode === 'flag') {
+    if (!ensurePatient()) {
+      closeDialog();
+      return;
+    }
     const item = readings.find(entry => entry.id === pendingFlagId);
     if (!item) {
       closeDialog();
@@ -1208,11 +1688,16 @@ $('#dialog-form').addEventListener('submit', async event => {
     return;
   }
   if (mode === 'reading') {
+    if (!ensureProxy()) {
+      closeDialog();
+      return;
+    }
     const value = toNumber(data.value);
     if (!Number.isFinite(value) || value < 0 || value > 80 || !isIsoDate(data.date) || !isTime(data.time) || !data.context) {
       toast('请检查血糖值、日期和时间');
       return;
     }
+    const proxyMember = viewAsMemberId ? activePreviewMember() : null;
     readings.push({
       id: createId('r'),
       date: data.date,
@@ -1221,20 +1706,22 @@ $('#dialog-form').addEventListener('submit', async event => {
       context: cleanLine(data.context, 20),
       note: cleanNote(data.note, 300),
       followUp: false,
-      followUpReason: ''
+      followUpReason: '',
+      source: proxyMember ? 'proxy' : 'manual',
+      recordedBy: proxyMember ? proxyMember.id : '',
+      recordedByName: proxyMember ? proxyMember.name : ''
     });
-    const search = $('#reading-search');
-    if (search) search.value = '';
-    const contextSelect = $('#reading-filter-context');
-    if (contextSelect) contextSelect.value = 'all';
-    const rangeSelect = $('#reading-filter-range');
-    if (rangeSelect) rangeSelect.value = 'all';
+    resetReadingFilters();
     closeDialog();
     refresh();
-    toast('血糖记录已保存');
+    toast(proxyMember ? `已代录血糖记录（标注由 ${proxyMember.name} 代录）` : '血糖记录已保存');
     return;
   }
   if (mode === 'meal') {
+    if (!ensurePatient()) {
+      closeDialog();
+      return;
+    }
     if (!isIsoDate(data.date) || !isTime(data.time) || !MEAL_TYPES.includes(data.type)) {
       toast('请检查餐食信息');
       return;
@@ -1301,26 +1788,63 @@ $('#dialog-form').addEventListener('submit', async event => {
     return;
   }
   if (mode === 'member') {
+    if (!ensurePatient()) {
+      closeDialog();
+      return;
+    }
     const name = requireText('name', '请填写家人称呼');
     if (!name) return;
-    familyMembers.push({
+    const scope = SCOPES.some(item => item.key === data.scope) ? data.scope : 'reminder';
+    const invitation = createMemberInvitation({
       id: createId('member'),
       name,
-      relation: cleanLine(data.relation, 20) || '家人'
+      relation: cleanLine(data.relation, 20) || '家人',
+      scope
     });
+    if (!invitation) {
+      toast('请检查成员信息');
+      return;
+    }
+    familyMembers.push(invitation);
     closeDialog();
     refresh();
-    toast('协作成员已添加');
+    toast('已创建本机模拟邀请（72 小时内有效），等待对方确认');
+    return;
+  }
+  if (mode === 'member-edit') {
+    if (!ensurePatient()) {
+      closeDialog();
+      return;
+    }
+    const member = familyMembers.find(item => item.id === form.dataset.memberId && item.id !== 'self');
+    if (!member) {
+      closeDialog();
+      toast('该成员记录不存在');
+      return;
+    }
+    if (!SCOPES.some(item => item.key === data.scope)) {
+      toast('请选择有效的授权范围');
+      return;
+    }
+    member.scope = data.scope;
+    closeDialog();
+    refresh();
+    toast(`已更新“${member.name}”的授权范围：${scopeLabelOf(member.scope)}`);
     return;
   }
   if (mode === 'reminder') {
+    if (!ensurePatient()) {
+      closeDialog();
+      return;
+    }
     const title = requireText('title', '请填写提醒内容');
     if (!title) return;
     if (!isIsoDate(data.date)) {
       toast('请选择有效的提醒日期');
       return;
     }
-    const assignee = familyMembers.some(member => member.id === data.assignee) ? data.assignee : 'self';
+    const assigneeMember = familyMembers.find(member => member.id === data.assignee && member.id !== 'self');
+    const assignee = assigneeMember && effectiveMemberStatus(assigneeMember) === 'active' ? assigneeMember.id : 'self';
     familyReminders.push({
       id: createId('reminder'),
       title,
@@ -1334,6 +1858,10 @@ $('#dialog-form').addEventListener('submit', async event => {
     return;
   }
   if (mode === 'appointment') {
+    if (!ensurePatient()) {
+      closeDialog();
+      return;
+    }
     if (!isIsoDate(data.date) || !isTime(data.time)) {
       toast('请选择有效的复诊日期和时间');
       return;
@@ -1348,6 +1876,7 @@ $('#dialog-form').addEventListener('submit', async event => {
 
 $('#question-form').addEventListener('submit', event => {
   event.preventDefault();
+  if (!ensurePatient()) return;
   const input = $('#question-input');
   const text = cleanLine(input.value, 160);
   if (!text) {
@@ -1386,6 +1915,7 @@ function focusQuestionButton(id, preferredDirection) {
   if (remove) remove.focus();
 }
 $('#question-list').addEventListener('click', event => {
+  if (!ensurePatient()) return;
   const moveButton = event.target.closest('[data-move-question]');
   if (moveButton) {
     const id = moveButton.dataset.moveQuestion;
@@ -1431,6 +1961,7 @@ function restoreFollowupFocus(id) {
 }
 
 $('#reading-table-body').addEventListener('click', event => {
+  if (!ensurePatient()) return;
   const flag = event.target.closest('[data-followup]');
   if (flag) {
     openDialog('flag', { id: flag.dataset.followup });
@@ -1474,6 +2005,7 @@ $('#meal-list').addEventListener('click', event => {
   }
   const button = event.target.closest('[data-delete-meal]');
   if (!button) return;
+  if (!ensurePatient()) return;
   const meal = meals.find(item => item.id === button.dataset.deleteMeal);
   if (!meal) return;
   const photoNote = meal.photo ? '照片也会一并删除，' : '';
@@ -1490,6 +2022,10 @@ $$('[data-meal-filter]').forEach(button => button.addEventListener('click', () =
 $('#family-reminder-list').addEventListener('change', event => {
   const input = event.target.closest('[data-toggle-reminder]');
   if (!input) return;
+  if (!ensurePatient()) {
+    refresh();
+    return;
+  }
   const reminder = familyReminders.find(item => item.id === input.dataset.toggleReminder);
   if (!reminder) return;
   reminder.done = input.checked;
@@ -1500,6 +2036,7 @@ $('#family-reminder-list').addEventListener('change', event => {
 $('#family-reminder-list').addEventListener('click', event => {
   const button = event.target.closest('[data-delete-reminder]');
   if (!button) return;
+  if (!ensurePatient()) return;
   const reminder = familyReminders.find(item => item.id === button.dataset.deleteReminder);
   if (!reminder) return;
   if (!window.confirm(`确定删除提醒“${reminder.title}”吗？`)) return;
@@ -1507,21 +2044,108 @@ $('#family-reminder-list').addEventListener('click', event => {
   refresh();
   toast('提醒已删除');
 });
-$('#family-members').addEventListener('click', event => {
-  const button = event.target.closest('[data-delete-member]');
-  if (!button) return;
-  const member = familyMembers.find(item => item.id === button.dataset.deleteMember);
-  if (!member || member.id === 'self') return;
-  if (!window.confirm(`确定移除协作成员“${member.name}”吗？分配给该成员的提醒会转交给我。`)) return;
-  familyMembers = familyMembers.filter(item => item.id !== member.id);
-  familyReminders = familyReminders.map(item => (
-    item.assignee === member.id ? { ...item, assignee: 'self' } : item
-  ));
+$('#family-preview-view').addEventListener('change', event => {
+  const input = event.target.closest('[data-toggle-reminder]');
+  if (!input) return;
+  const member = activePreviewMember();
+  const reminder = familyReminders.find(item => item.id === input.dataset.toggleReminder);
+  if (!member || !reminder || reminder.assignee !== member.id) {
+    refresh();
+    return;
+  }
+  reminder.done = input.checked;
   refresh();
-  toast('协作成员已移除');
+  const restored = [...document.querySelectorAll('#family-own-reminders [data-toggle-reminder]')].find(el => el.dataset.toggleReminder === reminder.id);
+  if (restored) restored.focus();
+  toast(input.checked ? '提醒已标记完成' : '提醒已恢复为待完成');
 });
-$('#flagged-reading-list').addEventListener('click', event => {
-  if (event.target.closest('[data-navigate="records"]')) switchView('records');
+$('#family-members').addEventListener('click', event => {
+  if (!ensurePatient()) return;
+  const previewButton = event.target.closest('[data-preview-member]');
+  if (previewButton) {
+    enterPreview(previewButton.dataset.previewMember);
+    return;
+  }
+  const editButton = event.target.closest('[data-edit-member]');
+  if (editButton) {
+    openDialog('member-edit', { id: editButton.dataset.editMember });
+    return;
+  }
+  const acceptButton = event.target.closest('[data-accept-member]');
+  if (acceptButton) {
+    const member = familyMembers.find(item => item.id === acceptButton.dataset.acceptMember && item.id !== 'self');
+    if (!member) return;
+    if (effectiveMemberStatus(member) !== 'invited') {
+      refresh();
+      toast('该邀请已失效，请重新邀请');
+      return;
+    }
+    member.status = 'active';
+    member.respondedAt = new Date().toISOString();
+    refresh();
+    toast(`已模拟接受邀请：${member.name}（${scopeLabelOf(member.scope)}）`);
+    return;
+  }
+  const rejectButton = event.target.closest('[data-reject-member]');
+  if (rejectButton) {
+    const member = familyMembers.find(item => item.id === rejectButton.dataset.rejectMember && item.id !== 'self');
+    if (!member) return;
+    if (effectiveMemberStatus(member) !== 'invited') {
+      refresh();
+      return;
+    }
+    member.status = 'rejected';
+    member.respondedAt = new Date().toISOString();
+    refresh();
+    toast(`已模拟拒绝邀请：${member.name}`);
+    return;
+  }
+  const revokeInviteButton = event.target.closest('[data-revoke-invite]');
+  if (revokeInviteButton) {
+    const member = familyMembers.find(item => item.id === revokeInviteButton.dataset.revokeInvite && item.id !== 'self');
+    if (!member) return;
+    if (!window.confirm(`确定撤回发给“${member.name}”的邀请吗？撤回后该邀请立即失效。`)) return;
+    member.status = 'revoked';
+    member.revokedAt = new Date().toISOString();
+    refresh();
+    toast(`已撤回对“${member.name}”的邀请`);
+    return;
+  }
+  const revokeButton = event.target.closest('[data-revoke-member]');
+  if (revokeButton) {
+    const member = familyMembers.find(item => item.id === revokeButton.dataset.revokeMember && item.id !== 'self');
+    if (!member) return;
+    if (!window.confirm(`确定撤回对“${member.name}”的全部授权吗？撤回立即生效，该成员将无法查看提醒、记录或代录；已分配给该成员的提醒会转交给你。`)) return;
+    member.status = 'revoked';
+    member.revokedAt = new Date().toISOString();
+    familyReminders = familyReminders.map(item => (
+      item.assignee === member.id ? { ...item, assignee: 'self' } : item
+    ));
+    refresh();
+    toast(`已撤回对“${member.name}”的授权，立即生效`);
+    return;
+  }
+  const reinviteButton = event.target.closest('[data-reinvite-member]');
+  if (reinviteButton) {
+    const member = familyMembers.find(item => item.id === reinviteButton.dataset.reinviteMember && item.id !== 'self');
+    if (!member) return;
+    openDialog('member', { name: member.name, relation: member.relation });
+    return;
+  }
+  const deleteButton = event.target.closest('[data-delete-member]');
+  if (deleteButton) {
+    const member = familyMembers.find(item => item.id === deleteButton.dataset.deleteMember && item.id !== 'self');
+    if (!member) return;
+    const status = effectiveMemberStatus(member);
+    if (status === 'active' || status === 'invited') {
+      toast('请先撤回授权或撤回邀请，再删除这条成员记录');
+      return;
+    }
+    if (!window.confirm(`确定删除“${member.name}”这条已失效的成员记录吗？`)) return;
+    familyMembers = familyMembers.filter(item => item.id !== member.id);
+    refresh();
+    toast('成员记录已删除');
+  }
 });
 $('#app-dialog').addEventListener('click', event => {
   if (event.target === $('#app-dialog')) closeDialog();
@@ -1548,7 +2172,7 @@ window.addEventListener('hashchange', () => {
   const view = location.hash.slice(1);
   if (VALID_VIEWS.includes(view)) switchView(view);
 });
-window.addEventListener('resize', () => renderChart(lastWeek()));
+window.addEventListener('resize', () => renderCharts());
 
 let hasDemoSession = false;
 try {
@@ -1568,9 +2192,14 @@ $('#demo-login-form').addEventListener('submit', event => {
   }
   $('#login-screen').hidden = true;
   $('#app-shell').hidden = false;
+  viewAsMemberId = null;
+  resetReadingFilters();
+  refresh();
   switchView('overview');
 });
 $('#logout-button').addEventListener('click', () => {
+  viewAsMemberId = null;
+  resetReadingFilters();
   try {
     sessionStorage.removeItem(KEYS.session);
   } catch {

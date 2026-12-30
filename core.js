@@ -135,6 +135,121 @@
     return next;
   }
 
+  /* ---------- 家庭协作：授权范围、邀请状态与可见数据 ---------- */
+  const SCOPES = [
+    {
+      key: 'reminder',
+      label: '仅提醒协作',
+      summary: '查看并完成分配给自己的提醒；不能查看血糖、餐食记录或趋势。',
+      permissions: ['reminders']
+    },
+    {
+      key: 'viewer',
+      label: '提醒 + 查看记录',
+      summary: '额外可只读查看近 30 天血糖和餐食记录；不能代录、修改或删除。',
+      permissions: ['reminders', 'viewRecords']
+    },
+    {
+      key: 'proxy',
+      label: '代录与协作',
+      summary: '额外可代录血糖（记录会标注代录来源）；不能修改或删除已存记录。',
+      permissions: ['reminders', 'viewRecords', 'proxyRecord']
+    }
+  ];
+  const MEMBER_STATUSES = ['invited', 'active', 'revoked', 'rejected', 'expired'];
+  const MEMBER_STATUS_LABELS = {
+    invited: '待接受',
+    active: '协作中',
+    revoked: '已撤回',
+    rejected: '已拒绝',
+    expired: '已过期'
+  };
+  const INVITE_TTL_HOURS = 72;
+  const MEMBER_VIEW_LIMIT_DAYS = 30;
+  const scopeMap = new Map(SCOPES.map(scope => [scope.key, scope]));
+
+  function normalizeScope(scope) {
+    return scopeMap.has(scope) ? scope : 'reminder';
+  }
+
+  function scopeInfo(scope) {
+    return scopeMap.get(scope) || null;
+  }
+
+  function scopePermissions(scope) {
+    const info = scopeMap.get(scope);
+    return info ? info.permissions.slice() : [];
+  }
+
+  // 旧成员记录没有 status 时按“协作中”兼容；待接受邀请超过 72 小时视为已过期
+  function effectiveMemberStatus(member, now = Date.now()) {
+    if (!member || typeof member !== 'object') return 'revoked';
+    const status = MEMBER_STATUSES.includes(member.status) ? member.status : 'active';
+    if (status !== 'invited') return status;
+    const expiresAt = Date.parse(member.inviteExpiresAt || '');
+    return Number.isFinite(expiresAt) && now > expiresAt ? 'expired' : 'invited';
+  }
+
+  // member 为 null 表示患者本人；其他情况必须处于协作中且范围包含该权限
+  function hasPermission(member, permission, now = Date.now()) {
+    if (!member) return true;
+    if (effectiveMemberStatus(member, now) !== 'active') return false;
+    return scopePermissions(member.scope || 'reminder').includes(permission);
+  }
+
+  function canAccessView(member, view, now = Date.now()) {
+    if (!member) return true;
+    if (!['overview', 'records', 'meals', 'family'].includes(view)) return false;
+    if (view === 'family') return hasPermission(member, 'reminders', now);
+    return hasPermission(member, 'viewRecords', now);
+  }
+
+  function withinLastDays(items, days, today) {
+    const base = localDate(today, '12:00');
+    if (!base) return [];
+    const from = isoDay(days - 1, base);
+    return (Array.isArray(items) ? items : []).filter(item => (
+      item && isIsoDate(item.date) && item.date >= from && item.date <= today
+    ));
+  }
+
+  // 家属可查看的血糖记录：仅 viewRecords 及以上的协作中成员，默认近 30 天（含今天）
+  function visibleReadings(readings, member, today = isoDay(), now = Date.now()) {
+    if (!member) return Array.isArray(readings) ? readings : [];
+    if (!hasPermission(member, 'viewRecords', now)) return [];
+    return withinLastDays(readings, MEMBER_VIEW_LIMIT_DAYS, today);
+  }
+
+  function visibleMeals(meals, member, today = isoDay(), now = Date.now()) {
+    if (!member) return Array.isArray(meals) ? meals : [];
+    if (!hasPermission(member, 'viewRecords', now)) return [];
+    return withinLastDays(meals, MEMBER_VIEW_LIMIT_DAYS, today);
+  }
+
+  function remindersForMember(reminders, memberId) {
+    if (!memberId) return [];
+    return (Array.isArray(reminders) ? reminders : []).filter(item => item && item.assignee === memberId);
+  }
+
+  // 新建一条“待接受”邀请记录（本机模拟，不生成真实邀请链接）
+  function createMemberInvitation(input = {}, now = Date.now()) {
+    const id = cleanLine(input.id, 80);
+    const name = cleanLine(input.name, 24);
+    if (!id || !name) return null;
+    const stamp = Number.isFinite(now) ? now : Date.now();
+    return {
+      id,
+      name,
+      relation: cleanLine(input.relation, 20) || '家人',
+      scope: normalizeScope(input.scope),
+      status: 'invited',
+      invitedAt: new Date(stamp).toISOString(),
+      inviteExpiresAt: new Date(stamp + INVITE_TTL_HOURS * 3600000).toISOString(),
+      respondedAt: '',
+      revokedAt: ''
+    };
+  }
+
   function summarizeReadings(readings) {
     const values = (Array.isArray(readings) ? readings : [])
       .map(item => Number(item && item.value))
@@ -330,6 +445,21 @@
     listContexts,
     filterReadings,
     moveItem,
+    SCOPES,
+    MEMBER_STATUSES,
+    MEMBER_STATUS_LABELS,
+    INVITE_TTL_HOURS,
+    MEMBER_VIEW_LIMIT_DAYS,
+    normalizeScope,
+    scopeInfo,
+    scopePermissions,
+    effectiveMemberStatus,
+    hasPermission,
+    canAccessView,
+    visibleReadings,
+    visibleMeals,
+    remindersForMember,
+    createMemberInvitation,
     summarizeReadings,
     dailyAverages,
     formatTick,

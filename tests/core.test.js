@@ -290,3 +290,125 @@ test('toCsv 输出表头、转义引号逗号换行并防护公式注入', () =>
   assert.equal(core.toCsv([]), '日期,时间,血糖值 (mmol/L),测量时点,备注,标记为复诊讨论,讨论原因');
   assert.equal(core.toCsv(null), '日期,时间,血糖值 (mmol/L),测量时点,备注,标记为复诊讨论,讨论原因');
 });
+
+test('授权档位与权限判断：患者本人、各授权范围和非协作状态', () => {
+  assert.deepEqual(core.scopePermissions('reminder'), ['reminders']);
+  assert.deepEqual(core.scopePermissions('viewer'), ['reminders', 'viewRecords']);
+  assert.deepEqual(core.scopePermissions('proxy'), ['reminders', 'viewRecords', 'proxyRecord']);
+  assert.deepEqual(core.scopePermissions('admin'), []);
+  assert.equal(core.normalizeScope('admin'), 'reminder');
+  assert.equal(core.normalizeScope('proxy'), 'proxy');
+  assert.equal(core.scopeInfo('viewer').label, '提醒 + 查看记录');
+  assert.equal(core.scopeInfo('admin'), null);
+
+  const now = Date.parse('2026-12-30T12:00:00+08:00');
+  const reminder = { id: 'm1', name: '女儿', scope: 'reminder', status: 'active' };
+  const viewer = { id: 'm2', name: '伴侣', scope: 'viewer', status: 'active' };
+  const proxy = { id: 'm3', name: '儿子', scope: 'proxy', status: 'active' };
+
+  assert.equal(core.hasPermission(null, 'reminders', now), true);
+  assert.equal(core.hasPermission(null, 'proxyRecord', now), true);
+
+  assert.equal(core.hasPermission(reminder, 'reminders', now), true);
+  assert.equal(core.hasPermission(reminder, 'viewRecords', now), false);
+  assert.equal(core.hasPermission(reminder, 'proxyRecord', now), false);
+
+  assert.equal(core.hasPermission(viewer, 'reminders', now), true);
+  assert.equal(core.hasPermission(viewer, 'viewRecords', now), true);
+  assert.equal(core.hasPermission(viewer, 'proxyRecord', now), false);
+
+  assert.equal(core.hasPermission(proxy, 'proxyRecord', now), true);
+  assert.equal(core.hasPermission(proxy, 'viewRecords', now), true);
+
+  // 旧成员数据没有 scope 字段时按最小授权（仅提醒）处理
+  const legacy = { id: 'family-demo', name: '家人', status: 'active' };
+  assert.equal(core.hasPermission(legacy, 'reminders', now), true);
+  assert.equal(core.hasPermission(legacy, 'viewRecords', now), false);
+
+  // 未接受、已过期、已撤回或已拒绝的成员一律没有权限
+  for (const status of ['revoked', 'rejected', 'expired']) {
+    assert.equal(core.hasPermission({ ...proxy, status }, 'reminders', now), false);
+    assert.equal(core.hasPermission({ ...proxy, status }, 'proxyRecord', now), false);
+  }
+  assert.equal(core.hasPermission({ ...proxy, status: 'invited', inviteExpiresAt: new Date(now + 3600000).toISOString() }, 'reminders', now), false);
+});
+
+test('邀请状态机：72 小时有效期、过期判定与新建邀请记录', () => {
+  const now = Date.parse('2026-12-30T12:00:00+08:00');
+  assert.equal(core.effectiveMemberStatus({ id: 'legacy' }, now), 'active');
+  assert.equal(core.effectiveMemberStatus({ status: 'revoked' }, now), 'revoked');
+  assert.equal(core.effectiveMemberStatus({ status: 'rejected' }, now), 'rejected');
+  assert.equal(core.effectiveMemberStatus({ status: 'expired' }, now), 'expired');
+  assert.equal(core.effectiveMemberStatus(null, now), 'revoked');
+
+  const invitation = core.createMemberInvitation({ id: 'member-1', name: '  女儿  ', relation: '子女', scope: 'viewer' }, now);
+  assert.equal(invitation.name, '女儿');
+  assert.equal(invitation.relation, '子女');
+  assert.equal(invitation.scope, 'viewer');
+  assert.equal(invitation.status, 'invited');
+  assert.equal(Date.parse(invitation.inviteExpiresAt) - now, 72 * 3600000);
+  assert.equal(core.effectiveMemberStatus(invitation, now + 3600000), 'invited');
+  assert.equal(core.effectiveMemberStatus(invitation, now + 72 * 3600000), 'invited');
+  assert.equal(core.effectiveMemberStatus(invitation, now + 72 * 3600000 + 1), 'expired');
+  assert.equal(core.hasPermission(invitation, 'reminders', now), false);
+  assert.equal(core.hasPermission(invitation, 'reminders', now + 72 * 3600000 + 1), false);
+
+  const fallback = core.createMemberInvitation({ id: 'm2', name: '爸爸', scope: 'admin' }, now);
+  assert.equal(fallback.scope, 'reminder');
+  assert.equal(fallback.relation, '家人');
+  assert.equal(core.createMemberInvitation({ id: 'm3', name: '' }, now), null);
+  assert.equal(core.createMemberInvitation({ id: '', name: 'x' }, now), null);
+});
+
+test('家属视角访问控制与近 30 天可见范围', () => {
+  const today = '2026-12-30';
+  const now = Date.parse('2026-12-30T12:00:00+08:00');
+  const reminder = { id: 'm1', name: '女儿', scope: 'reminder', status: 'active' };
+  const viewer = { id: 'm2', name: '伴侣', scope: 'viewer', status: 'active' };
+  const proxy = { id: 'm3', name: '儿子', scope: 'proxy', status: 'active' };
+  const revoked = { id: 'm4', name: '家人', scope: 'proxy', status: 'revoked' };
+
+  assert.equal(core.canAccessView(null, 'overview'), true);
+  assert.equal(core.canAccessView(null, 'unknown'), true);
+  assert.equal(core.canAccessView(reminder, 'family'), true);
+  assert.equal(core.canAccessView(reminder, 'overview'), false);
+  assert.equal(core.canAccessView(reminder, 'records'), false);
+  assert.equal(core.canAccessView(reminder, 'meals'), false);
+  assert.equal(core.canAccessView(reminder, 'unknown'), false);
+  assert.equal(core.canAccessView(viewer, 'overview'), true);
+  assert.equal(core.canAccessView(viewer, 'records'), true);
+  assert.equal(core.canAccessView(viewer, 'meals'), true);
+  assert.equal(core.canAccessView(viewer, 'family'), true);
+  assert.equal(core.canAccessView(proxy, 'records'), true);
+  assert.equal(core.canAccessView(revoked, 'family'), false);
+  assert.equal(core.canAccessView(revoked, 'records'), false);
+  assert.equal(core.canAccessView({ ...viewer, status: 'invited' }, 'records'), false);
+
+  const readings = [
+    reading('2026-12-30', '08:00', 7.2, '空腹'),
+    reading('2026-12-01', '08:00', 6.8, '空腹'),
+    reading('2026-11-30', '08:00', 6.0, '空腹'),
+    reading('2026-12-31', '08:00', 8.0, '空腹')
+  ];
+  assert.equal(core.visibleReadings(readings, null, today, now).length, 4);
+  assert.equal(core.visibleReadings(readings, reminder, today, now).length, 0);
+  assert.deepEqual(core.visibleReadings(readings, viewer, today, now).map(item => item.date), ['2026-12-30', '2026-12-01']);
+  assert.equal(core.visibleReadings(readings, proxy, today, now).length, 2);
+  assert.equal(core.visibleReadings(readings, revoked, today, now).length, 0);
+  assert.deepEqual(core.visibleReadings(null, viewer, today, now), []);
+
+  const meals = [{ date: '2026-12-30' }, { date: '2026-11-30' }, { date: '2026-12-01' }];
+  assert.equal(core.visibleMeals(meals, proxy, today, now).length, 2);
+  assert.equal(core.visibleMeals(meals, reminder, today, now).length, 0);
+  assert.equal(core.visibleMeals(meals, null, today, now).length, 3);
+  assert.deepEqual(core.visibleMeals(null, viewer, today, now), []);
+
+  const reminders = [
+    { id: 'a', assignee: 'm1' },
+    { id: 'b', assignee: 'self' },
+    { id: 'c', assignee: 'm1' }
+  ];
+  assert.deepEqual(core.remindersForMember(reminders, 'm1').map(item => item.id), ['a', 'c']);
+  assert.deepEqual(core.remindersForMember(reminders, ''), []);
+  assert.deepEqual(core.remindersForMember(null, 'm1'), []);
+});
