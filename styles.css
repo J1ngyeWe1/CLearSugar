@@ -151,3 +151,48 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,te
   .print-summary .summary-flag-head strong,.print-summary .summary-flag-head span,.print-summary .summary-flag-head time,.print-summary .summary-flagged p{color:#111}
   .print-summary .summary-disclaimer{margin-top:12pt;padding-top:6pt;border-top:.6pt solid #999;font-size:8.5pt;color:#333}
 }
+
+/* ---------- 统计口径说明、记录筛选与总览复诊清单 ---------- */
+.stat-scope{margin:8px 0 0;color:#758075;font-size:9.5px;line-height:1.6}
+.records-stat-scope{margin:-4px 0 14px;padding:8px 10px;border:1px solid #e7ece3;border-left:2px solid #95ad72;border-radius:3px;background:#f8faf5;color:#5d695d;font-size:10px}
+.family-stat-scope{margin-top:7px}
+.reading-filters{display:flex;flex-wrap:wrap;align-items:flex-end;gap:8px 12px;padding:0 0 12px}
+.filter-field{display:flex;flex-direction:column;gap:4px;min-width:126px}
+.filter-field label{color:#758075;font-size:9px;letter-spacing:.02em}
+.filter-field select{height:33px;border:1px solid #dfe5dd;border-radius:3px;background:#fff;color:#354137;font:10px var(--sans);padding:0 8px}
+.filter-field select:focus{outline:none;border-color:#95ad72;box-shadow:0 0 0 2px #b7d86b35}
+.reading-filter-reset{margin:0 0 5px;padding:6px 2px;color:#55713a;font-size:10px;text-decoration:underline;text-underline-offset:2px}
+.reading-filter-reset[hidden]{display:none}
+.filter-note{flex:1 1 100%;margin:0;color:#8a9488;font-size:9.5px;line-height:1.55}
+.prep-review-heading{margin-top:26px}
+.prep-review-grid{margin-bottom:15px}
+.prep-review-panel{display:flex;flex-direction:column;padding:16px 18px}
+.prep-review-top{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.prep-review-top h3{margin:2px 0 0;color:#26332b;font:600 15px var(--serif)}
+.overview-list{flex:1;min-height:54px;margin:11px 0 0}
+.overview-items{list-style:none;margin:0;padding:0}
+.overview-items li{padding:9px 0;border-top:1px solid #eef0eb}
+.overview-items li:first-child{border-top:0;padding-top:2px}
+.overview-item-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.overview-item-head strong{color:#354137;font:600 11px var(--mono)}
+.overview-item-head span{color:#8a9488;font:9px var(--mono);white-space:nowrap}
+.overview-items p{margin:4px 0 0;color:#6d7868;font-size:10px;line-height:1.6;overflow-wrap:anywhere}
+.overview-questions{margin:0;padding-left:18px;color:#354137;font-size:11px;line-height:1.65}
+.overview-questions li{margin-bottom:4px;overflow-wrap:anywhere}
+.overview-questions li:last-child{margin-bottom:0}
+.overview-empty{margin:2px 0 0;padding:11px 12px;border:1px dashed #dfe5dd;border-radius:3px;background:#fafbf8;color:#7a8579;font-size:10px;line-height:1.65}
+.overview-more{margin:8px 0 0;color:#7a8579;font-size:9.5px}
+.prep-review-foot{margin:12px 0 0;padding-top:9px;border-top:1px solid #eef0eb;color:#8a9488;font-size:9.5px;line-height:1.55}
+.question-actions{flex:none;display:flex;align-items:center;gap:2px}
+.icon-action{display:grid;place-items:center;width:26px;height:26px;padding:0;border:0;border-radius:3px;background:none;color:#7f897f;font:11px var(--mono);cursor:pointer}
+.icon-action:hover:not(:disabled){background:#f1f5ea;color:#42553a}
+.icon-action:disabled{opacity:.28;cursor:default}
+.question-actions .row-more{display:grid;place-items:center;width:26px;height:26px;padding:0;border-radius:3px;font-size:15px;line-height:1}
+.question-actions .row-more:hover{background:#f1f5ea;color:#42553a}
+@media(max-width:720px){
+  .filter-field{flex:1 1 130px;min-width:0}
+  .filter-field select{width:100%}
+  .reading-filter-reset{margin-bottom:0}
+  .prep-review-panel{padding:14px}
+  .records-stat-scope{margin-top:-2px}
+}

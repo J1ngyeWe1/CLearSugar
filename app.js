@@ -4,6 +4,7 @@
 const {
   pad2, isoDay, isIsoDate, isTime, localDate, dateLabel, formatShortDate, formatLocalDateTime,
   cleanLine, filterLastWeek, dailyAverages, formatTick, chartDomain,
+  CONTEXT_ORDER, lastWeekRange, listContexts, filterReadings, moveItem,
   buildSummary, formatSummaryText, toCsv
 } = window.ChengTangCore;
 
@@ -427,9 +428,21 @@ function renderChart(entries) {
 }
 
 /* ---------- 页面渲染 ---------- */
+function statsScopeText(entries, options = {}) {
+  const metricLabel = options.metricLabel || '均值与范围';
+  const list = (Array.isArray(entries) ? entries : []).filter(item => item && Number.isFinite(Number(item.value)));
+  if (!list.length) return '近 7 天内暂无血糖记录。';
+  const range = lastWeekRange(isoDay());
+  const contexts = listContexts(list);
+  const parts = [`近 7 天（${formatShortDate(range.from)}–${formatShortDate(range.to)}）`];
+  if (options.includeUnit) parts.push('单位 mmol/L');
+  parts.push(`${metricLabel}包含测量时点：${contexts.join('、')}`);
+  return `${parts.join(' · ')}。`;
+}
 function renderMetrics() {
   const entries = lastWeek();
-  const values = entries.map(item => item.value).filter(Number.isFinite);
+  const validEntries = entries.filter(item => item && Number.isFinite(item.value));
+  const values = validEntries.map(item => item.value);
   const average = values.length ? (values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(1) : '—';
   const range = values.length ? `${Math.min(...values).toFixed(1)}–${Math.max(...values).toFixed(1)}` : '—';
   $('#reading-count').textContent = values.length;
@@ -438,15 +451,34 @@ function renderMetrics() {
   $('#prep-count').textContent = `${values.length} 条`;
   $('#records-count-metric').innerHTML = `${values.length} <small>条</small>`;
   $('#records-average-metric').innerHTML = values.length ? `${average} <small>mmol/L</small>` : '—';
-  $('#records-range-metric').textContent = range;
+  $('#records-range-metric').innerHTML = values.length ? `${range} <small>mmol/L</small>` : '—';
+  const scope = `统计口径：${statsScopeText(validEntries, { includeUnit: true })}`;
+  const overviewScope = $('#overview-stat-scope');
+  if (overviewScope) overviewScope.textContent = scope;
+  const recordsScope = $('#records-stat-scope');
+  if (recordsScope) recordsScope.textContent = scope;
   $('#meal-count').textContent = meals.length;
   renderChart(entries);
 }
+function renderReadingFilterOptions() {
+  const select = $('#reading-filter-context');
+  if (!select) return;
+  const previous = select.value || 'all';
+  const extra = listContexts(readings).filter(context => !CONTEXT_ORDER.includes(context));
+  const options = [...CONTEXT_ORDER, ...extra];
+  const signature = options.join('|');
+  if (select.dataset.options !== signature) {
+    select.innerHTML = ['<option value="all">全部时点</option>', ...options.map(context => `<option value="${esc(context)}">${esc(context)}</option>`)].join('');
+    select.dataset.options = signature;
+  }
+  select.value = previous === 'all' || options.includes(previous) ? previous : 'all';
+}
 function renderReadings() {
-  const query = $('#reading-search').value.trim().toLowerCase();
-  const items = sortedReadings().filter(item => (
-    `${item.context} ${item.note} ${item.date} ${item.time}`.toLowerCase().includes(query)
-  ));
+  const query = $('#reading-search')?.value || '';
+  const context = $('#reading-filter-context')?.value || 'all';
+  const range = $('#reading-filter-range')?.value || 'all';
+  const all = sortedReadings();
+  const items = filterReadings(all, { query, context, range, today: isoDay() });
   $('#reading-table-body').innerHTML = items.length ? items.map(item => `
     <tr>
       <td>${esc(dateLabel(item))}</td>
@@ -458,8 +490,11 @@ function renderReadings() {
         <button class="row-more" type="button" data-delete-reading="${esc(item.id)}" aria-label="删除 ${esc(dateLabel(item))} ${item.value.toFixed(1)} mmol/L 的记录">×</button>
       </td>
     </tr>
-  `).join('') : '<tr><td colspan="5" class="empty-row">没有找到匹配的记录</td></tr>';
-  $('#reading-table-count').textContent = `显示 ${items.length} 条记录`;
+  `).join('') : `<tr><td colspan="5" class="empty-row">${all.length ? '没有找到匹配的记录' : '还没有血糖记录'}</td></tr>`;
+  const active = Boolean(query.trim()) || context !== 'all' || range !== 'all';
+  $('#reading-table-count').textContent = active ? `筛选显示 ${items.length} 条 / 共 ${all.length} 条` : `共 ${all.length} 条记录`;
+  const reset = $('#reading-filter-reset');
+  if (reset) reset.hidden = !active;
 }
 function renderRecent() {
   const latest = sortedReadings()[0];
@@ -557,6 +592,8 @@ function renderFamily() {
   const average = values.length ? (values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(1) : '—';
   $('#family-reading-count').textContent = values.length;
   $('#family-reading-average').textContent = values.length ? average : '—';
+  const familyScope = $('#family-stat-scope');
+  if (familyScope) familyScope.textContent = `统计口径：${statsScopeText(recent, { metricLabel: '均值' })}`;
 }
 function renderQuestions() {
   const list = $('#question-list');
@@ -564,12 +601,46 @@ function renderQuestions() {
   const count = $('#question-count');
   if (count) count.textContent = questions.length;
   list.innerHTML = questions.length ? questions.map((item, index) => `
-    <li class="question-item">
+    <li class="question-item" data-question-item="${esc(item.id)}">
       <span class="question-index">${index + 1}</span>
       <span class="question-text">${esc(item.text)}</span>
-      <button class="row-more" type="button" data-delete-question="${esc(item.id)}" aria-label="删除问题：${esc(item.text)}">×</button>
+      <span class="question-actions">
+        ${questions.length > 1 ? `<button class="icon-action" type="button" data-move-question="${esc(item.id)}" data-direction="up" aria-label="上移问题：${esc(item.text)}" ${index === 0 ? 'disabled' : ''}>↑</button><button class="icon-action" type="button" data-move-question="${esc(item.id)}" data-direction="down" aria-label="下移问题：${esc(item.text)}" ${index === questions.length - 1 ? 'disabled' : ''}>↓</button>` : ''}
+        <button class="row-more" type="button" data-delete-question="${esc(item.id)}" aria-label="删除问题：${esc(item.text)}">×</button>
+      </span>
     </li>
   `).join('') : '<li class="question-empty">还没有问题，先添加一条吧。</li>';
+}
+function renderPrepReview() {
+  const flags = sortedReadings().filter(item => item.followUp);
+  const flagCount = $('#overview-flag-count');
+  if (flagCount) flagCount.textContent = flags.length;
+  const flagList = $('#overview-flagged-list');
+  if (flagList) {
+    if (!flags.length) {
+      flagList.innerHTML = '<p class="overview-empty">还没有手动标记的读数。可以在「血糖与复诊」页把想和医生讨论的记录标成“标记讨论”。</p>';
+    } else {
+      const shown = flags.slice(0, 2);
+      const rest = flags.length - shown.length;
+      flagList.innerHTML = `<ul class="overview-items">${shown.map(item => `
+        <li>
+          <div class="overview-item-head"><strong>${item.value.toFixed(1)} mmol/L · ${esc(item.context)}</strong><span>${esc(dateLabel(item))}</span></div>
+          <p>${esc(item.followUpReason ? `讨论原因：${item.followUpReason}` : (item.note || '已手动标记，希望在复诊时讨论。'))}</p>
+        </li>`).join('')}</ul>${rest > 0 ? `<p class="overview-more">还有 ${rest} 条，可在「血糖与复诊」页查看全部。</p>` : ''}`;
+    }
+  }
+  const questionCount = $('#overview-question-count');
+  if (questionCount) questionCount.textContent = questions.length;
+  const questionList = $('#overview-question-list');
+  if (questionList) {
+    if (!questions.length) {
+      questionList.innerHTML = '<p class="overview-empty">还没有写下想问医生的问题，可以在「血糖与复诊」页的问题清单里添加。</p>';
+    } else {
+      const shown = questions.slice(0, 3);
+      const rest = questions.length - shown.length;
+      questionList.innerHTML = `<ol class="overview-questions">${shown.map(item => `<li>${esc(item.text)}</li>`).join('')}</ol>${rest > 0 ? `<p class="overview-more">还有 ${rest} 个问题，可在「血糖与复诊」页查看全部。</p>` : ''}`;
+    }
+  }
 }
 
 /* ---------- 日期头部、问候语与复诊倒计时 ---------- */
@@ -971,11 +1042,13 @@ const safeRender = (label, render) => {
 function refresh() {
   persist();
   safeRender('指标', renderMetrics);
+  safeRender('记录筛选选项', renderReadingFilterOptions);
   safeRender('记录表', renderReadings);
   safeRender('最近动态', renderRecent);
   safeRender('餐食', renderMeals);
   safeRender('家庭协作', renderFamily);
   safeRender('问题清单', renderQuestions);
+  safeRender('复诊清单', renderPrepReview);
 }
 
 /* ---------- 初始化与事件 ---------- */
@@ -1150,6 +1223,12 @@ $('#dialog-form').addEventListener('submit', async event => {
       followUp: false,
       followUpReason: ''
     });
+    const search = $('#reading-search');
+    if (search) search.value = '';
+    const contextSelect = $('#reading-filter-context');
+    if (contextSelect) contextSelect.value = 'all';
+    const rangeSelect = $('#reading-filter-range');
+    if (rangeSelect) rangeSelect.value = 'all';
     closeDialog();
     refresh();
     toast('血糖记录已保存');
@@ -1289,7 +1368,36 @@ $('#question-form').addEventListener('submit', event => {
   toast('问题已添加');
 });
 $('#question-input').addEventListener('input', event => event.target.setCustomValidity(''));
+function focusQuestionButton(id, preferredDirection) {
+  const row = [...document.querySelectorAll('[data-question-item]')].find(el => el.dataset.questionItem === id);
+  if (!row) return;
+  const direction = preferredDirection === 'up' ? 'up' : 'down';
+  const preferred = row.querySelector(`[data-direction="${direction}"]`);
+  if (preferred && !preferred.disabled) {
+    preferred.focus();
+    return;
+  }
+  const other = row.querySelector(`[data-direction="${direction === 'up' ? 'down' : 'up'}"]`);
+  if (other && !other.disabled) {
+    other.focus();
+    return;
+  }
+  const remove = row.querySelector('[data-delete-question]');
+  if (remove) remove.focus();
+}
 $('#question-list').addEventListener('click', event => {
+  const moveButton = event.target.closest('[data-move-question]');
+  if (moveButton) {
+    const id = moveButton.dataset.moveQuestion;
+    const direction = moveButton.dataset.direction;
+    const next = moveItem(questions, id, direction);
+    if (next === questions) return;
+    questions = next;
+    refresh();
+    focusQuestionButton(id, direction);
+    toast(direction === 'up' ? '问题已上移' : '问题已下移');
+    return;
+  }
   const button = event.target.closest('[data-delete-question]');
   if (!button) return;
   const item = questions.find(entry => entry.id === button.dataset.deleteQuestion);
@@ -1303,6 +1411,18 @@ $('#question-list').addEventListener('click', event => {
 });
 
 $('#reading-search').addEventListener('input', renderReadings);
+$('#reading-filter-context')?.addEventListener('change', renderReadings);
+$('#reading-filter-range')?.addEventListener('change', renderReadings);
+$('#reading-filter-reset')?.addEventListener('click', () => {
+  const search = $('#reading-search');
+  const contextSelect = $('#reading-filter-context');
+  const rangeSelect = $('#reading-filter-range');
+  if (search) search.value = '';
+  if (contextSelect) contextSelect.value = 'all';
+  if (rangeSelect) rangeSelect.value = 'all';
+  renderReadings();
+  if (search) search.focus();
+});
 
 function restoreFollowupFocus(id) {
   if (!id) return;

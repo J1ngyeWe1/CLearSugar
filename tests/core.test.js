@@ -90,6 +90,62 @@ test('filterLastWeek 只包含近 7 天且排除未来日期', () => {
   assert.deepEqual(core.filterLastWeek(null, today), []);
 });
 
+test('listContexts 按固定时点顺序去重，并保留旧数据自定义时点', () => {
+  assert.deepEqual(core.listContexts([]), []);
+  assert.deepEqual(core.listContexts(null), []);
+  assert.deepEqual(core.listContexts([
+    reading('2026-12-29', '21:00', 8.0, '晚餐后'),
+    reading('2026-12-29', '08:00', 7.0, '早餐后'),
+    reading('2026-12-28', '08:00', 6.5, '空腹'),
+    reading('2026-12-27', '03:00', 5.9, '凌晨'),
+    reading('2026-12-26', '08:00', 6.6, '空腹'),
+    { context: 123 },
+    null
+  ]), ['空腹', '早餐后', '晚餐后', '凌晨']);
+});
+
+test('filterReadings 按搜索词、测量时点与时间范围筛选', () => {
+  const today = '2026-12-29';
+  const list = [
+    reading('2026-11-29', '08:00', 5.9, '空腹'),            // 30 天窗口外
+    reading('2026-11-30', '08:00', 6.0, '空腹', { note: 'boundary 30' }), // 30 天边界
+    reading('2026-12-22', '08:00', 6.1, '空腹'),            // 7 天窗口外
+    reading('2026-12-23', '08:00', 6.2, '空腹'),            // 7 天边界
+    reading('2026-12-27', '12:15', 9.1, '午餐后', { note: 'Lunch walk' }),
+    reading('2026-12-29', '08:00', 8.1, '早餐后'),
+    reading('2026-12-30', '08:00', 7.7, '空腹'),            // 未来日期
+    { id: 'bad', context: '空腹' },
+    null
+  ];
+  const ids = (options) => core.filterReadings(list, { today, ...options }).map(item => item.id);
+
+  assert.deepEqual(ids({}), ['2026-11-29-08:00', '2026-11-30-08:00', '2026-12-22-08:00', '2026-12-23-08:00', '2026-12-27-12:15', '2026-12-29-08:00', '2026-12-30-08:00']);
+  assert.deepEqual(ids({ range: '7' }), ['2026-12-23-08:00', '2026-12-27-12:15', '2026-12-29-08:00']);
+  assert.deepEqual(ids({ range: '30' }), ['2026-11-30-08:00', '2026-12-22-08:00', '2026-12-23-08:00', '2026-12-27-12:15', '2026-12-29-08:00']);
+  assert.deepEqual(ids({ range: 'unknown' }), ids({}));
+  assert.deepEqual(ids({ context: '空腹', range: '7' }), ['2026-12-23-08:00']);
+  assert.deepEqual(ids({ context: '不存在的时点' }), []);
+  assert.deepEqual(ids({ query: 'lunch' }), ['2026-12-27-12:15']);
+  assert.deepEqual(ids({ query: ' 午餐 ' }), ['2026-12-27-12:15']);
+  assert.deepEqual(ids({ query: '12:15' }), ['2026-12-27-12:15']);
+  assert.deepEqual(ids({ query: '2026-12-29' }), ['2026-12-29-08:00']);
+  assert.deepEqual(ids({ query: '没有匹配' }), []);
+  assert.deepEqual(core.filterReadings(null, { today }), []);
+});
+
+test('moveItem 调整顺序且越界或无效输入不改动原数组', () => {
+  const list = [{ id: 'q1', text: 'a' }, { id: 'q2', text: 'b' }, { id: 'q3', text: 'c' }];
+  const movedUp = core.moveItem(list, 'q2', 'up');
+  assert.deepEqual(movedUp.map(item => item.id), ['q2', 'q1', 'q3']);
+  assert.deepEqual(list.map(item => item.id), ['q1', 'q2', 'q3']);
+  assert.deepEqual(core.moveItem(list, 'q2', 'down').map(item => item.id), ['q1', 'q3', 'q2']);
+  assert.equal(core.moveItem(list, 'q1', 'up'), list);
+  assert.equal(core.moveItem(list, 'q3', 'down'), list);
+  assert.equal(core.moveItem(list, 'missing', 'up'), list);
+  assert.equal(core.moveItem(list, 'q1', 'left'), list);
+  assert.deepEqual(core.moveItem(null, 'q1', 'up'), []);
+});
+
 test('summarizeReadings 空数组与正常统计', () => {
   assert.deepEqual(core.summarizeReadings([]), { count: 0, average: null, min: null, max: null, range: '—' });
   const result = core.summarizeReadings([

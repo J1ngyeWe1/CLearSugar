@@ -13,6 +13,12 @@
   const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
   const CONTEXT_ORDER = ['空腹', '早餐前', '早餐后', '午餐前', '午餐后', '晚餐前', '晚餐后', '睡前', '其他'];
   const SUMMARY_TITLE = '复诊沟通摘要（近 7 天）';
+  // 记录列表的时间范围筛选：key 用于 select，days 为含今天在内的自然日数，null 表示不限
+  const READING_RANGES = [
+    { key: '7', label: '近 7 天', days: 7 },
+    { key: '30', label: '近 30 天', days: 30 },
+    { key: 'all', label: '全部时间', days: null }
+  ];
 
   /* ---------- 日期与文本 ---------- */
   const pad2 = value => String(value).padStart(2, '0');
@@ -78,6 +84,55 @@
     return (Array.isArray(readings) ? readings : []).filter(item => (
       item && isIsoDate(item.date) && item.date >= from && item.date <= to
     ));
+  }
+
+  // 已录入读数包含的测量时点：按固定顺序排列，旧数据里的自定义时点追加在后
+  function listContexts(readings) {
+    const seen = new Set();
+    (Array.isArray(readings) ? readings : []).forEach(item => {
+      const context = item && typeof item.context === 'string' ? item.context.trim() : '';
+      if (context) seen.add(context);
+    });
+    const ordered = CONTEXT_ORDER.filter(context => seen.has(context));
+    seen.forEach(context => {
+      if (!ordered.includes(context)) ordered.push(context);
+    });
+    return ordered;
+  }
+
+  // 记录列表筛选：仅按搜索词、测量时点和时间范围过滤，不改变统计或摘要
+  function filterReadings(readings, options = {}) {
+    const queryText = typeof options.query === 'string' ? options.query.trim().toLowerCase() : '';
+    const context = typeof options.context === 'string' && options.context ? options.context : 'all';
+    const rangeKey = options.range == null ? 'all' : String(options.range);
+    const rangeSpec = READING_RANGES.find(item => item.key === rangeKey) || READING_RANGES[READING_RANGES.length - 1];
+    const today = isIsoDate(options.today) ? options.today : isoDay();
+    const base = rangeSpec.days ? localDate(today, '12:00') : null;
+    const from = base ? isoDay(rangeSpec.days - 1, base) : null;
+    return (Array.isArray(readings) ? readings : []).filter(item => {
+      if (!item || !isIsoDate(item.date)) return false;
+      if (context !== 'all' && item.context !== context) return false;
+      if (from && (item.date < from || item.date > today)) return false;
+      if (queryText) {
+        const haystack = `${item.context || ''} ${item.note || ''} ${item.date || ''} ${item.time || ''}`.toLowerCase();
+        if (!haystack.includes(queryText)) return false;
+      }
+      return true;
+    });
+  }
+
+  // 调整列表顺序（如复诊问题上移/下移）：越界或 id 不存在时原样返回，不修改入参
+  function moveItem(list, id, direction) {
+    const items = Array.isArray(list) ? list : [];
+    const step = direction === 'up' ? -1 : direction === 'down' ? 1 : 0;
+    if (!step) return items;
+    const index = items.findIndex(item => item && item.id === id);
+    if (index < 0) return items;
+    const target = index + step;
+    if (target < 0 || target >= items.length) return items;
+    const next = items.slice();
+    [next[index], next[target]] = [next[target], next[index]];
+    return next;
   }
 
   function summarizeReadings(readings) {
@@ -260,6 +315,7 @@
     TIME_RE,
     CONTEXT_ORDER,
     SUMMARY_TITLE,
+    READING_RANGES,
     pad2,
     isoDay,
     isIsoDate,
@@ -271,6 +327,9 @@
     cleanLine,
     lastWeekRange,
     filterLastWeek,
+    listContexts,
+    filterReadings,
+    moveItem,
     summarizeReadings,
     dailyAverages,
     formatTick,
